@@ -1,0 +1,112 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-16 -16 1436 556" width="1436" height="556" font-family="Roboto, sans-serif" fill="#111">
+  <defs>
+    <marker id="ah" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L9,4.5 L0,9 Z" fill="#222"/>
+    </marker>
+    <marker id="ahd" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L9,4.5 L0,9 Z" fill="#555"/>
+    </marker>
+  </defs>
+
+  <rect x="-16" y="-16" width="1436" height="556" fill="#FFFFFF"/>
+
+  <!-- ============ Inputs (pink) ============ -->
+  <g stroke="#222" stroke-width="1" fill="#F8D7E0">
+    <rect x="20" y="50" width="130" height="56" rx="4"/>
+    <rect x="20" y="400" width="130" height="60" rx="4"/>
+  </g>
+  <g text-anchor="middle">
+    <text x="85" y="72" font-size="14" font-weight="600">lesion_idx</text>
+    <text x="85" y="90" font-size="12">(B,)</text>
+    <text x="85" y="425" font-size="14" font-weight="600">coords</text>
+    <text x="85" y="443" font-size="12">(B, N, 4)</text>
+  </g>
+
+  <!-- ============ Time encoder (grey) ============ -->
+  <rect x="20" y="290" width="130" height="56" rx="4" stroke="#222" stroke-width="1" fill="#F2F2F2"/>
+  <g text-anchor="middle">
+    <text x="85" y="312" font-size="13" font-weight="600">TimeEncoder</text>
+    <text x="85" y="330" font-size="12">sin/cos, 6 freq → 12</text>
+  </g>
+
+  <!-- ============ Lesion embedding (lavender) ============ -->
+  <rect x="200" y="50" width="170" height="56" rx="4" stroke="#222" stroke-width="1" fill="#E3DEF7"/>
+  <g text-anchor="middle">
+    <text x="285" y="72" font-size="14" font-weight="600">Embedding</text>
+    <text x="285" y="90" font-size="12">num_lesions × 128</text>
+  </g>
+
+  <!-- ============ latent_adapt (orange) ============ -->
+  <rect x="400" y="40" width="200" height="120" rx="4" stroke="#222" stroke-width="1" fill="#FCDDB0"/>
+  <g text-anchor="middle">
+    <text x="500" y="66" font-size="13" font-weight="600">latent_adapt (MLP)</text>
+    <text x="500" y="88" font-size="12">Linear 140 → 128, LeakyReLU</text>
+    <text x="500" y="106" font-size="12">Linear 128 → 128, LeakyReLU</text>
+    <text x="500" y="124" font-size="12">LayerNorm → z (128)</text>
+  </g>
+
+  <!-- ============ SIREN stack (blue) ============ -->
+  <rect x="660" y="200" width="260" height="230" rx="4" stroke="#222" stroke-width="1" fill="#EAF3FC"/>
+  <g stroke="#222" stroke-width="1" fill="#CFE5F8">
+    <rect x="672" y="236" width="236" height="40" rx="3"/>
+    <rect x="672" y="286" width="236" height="60" rx="3"/>
+    <rect x="672" y="362" width="236" height="36" rx="3"/>
+  </g>
+  <g text-anchor="middle">
+    <text x="790" y="222" font-size="13" font-weight="600">SIREN stack (FiLM from z)</text>
+    <text x="790" y="252" font-size="13" font-weight="600">Input SIREN layer</text>
+    <text x="790" y="268" font-size="12">3 → 512, ω₀ = 45</text>
+    <text x="790" y="306" font-size="13" font-weight="600">8 × SIREN layers</text>
+    <text x="790" y="324" font-size="12">512 → 512, sin(ω₀(γ·Wx + β))</text>
+    <text x="790" y="340" font-size="12">γ, β from z in every layer</text>
+    <text x="790" y="384" font-size="13" font-weight="600">Linear 512 → 1</text>
+  </g>
+
+  <!-- ============ Output (green) ============ -->
+  <rect x="960" y="352" width="120" height="56" rx="4" stroke="#222" stroke-width="1" fill="#D2F0D6"/>
+  <g text-anchor="middle">
+    <text x="1020" y="376" font-size="14" font-weight="600">logit</text>
+    <text x="1020" y="394" font-size="12">(B, N)</text>
+  </g>
+
+  <!-- ============ Region prior (optional, dashed) ============ -->
+  <rect x="960" y="440" width="120" height="44" rx="4" stroke="#555" stroke-width="1" stroke-dasharray="5 4" fill="none"/>
+  <g text-anchor="middle" font-size="12">
+    <text x="1020" y="458">region prior</text>
+    <text x="1020" y="474">eval only</text>
+  </g>
+
+  <!-- ============ Arrows ============ -->
+  <g stroke="#222" stroke-width="1.2" fill="none" marker-end="url(#ah)">
+    <line x1="150" y1="78" x2="200" y2="78"/>
+    <line x1="370" y1="78" x2="400" y2="78"/>
+    <polyline points="150,318 470,318 470,160"/>
+    <line x1="85" y1="400" x2="85" y2="346"/>
+    <polyline points="150,430 640,430 640,254 672,254"/>
+    <line x1="790" y1="276" x2="790" y2="286"/>
+    <line x1="790" y1="346" x2="790" y2="362"/>
+    <line x1="920" y1="380" x2="960" y2="380"/>
+  </g>
+  <g stroke="#555" stroke-width="1.2" fill="none" stroke-dasharray="5 4" marker-end="url(#ahd)">
+    <polyline points="600,100 790,100 790,200"/>
+    <line x1="1020" y1="440" x2="1020" y2="408"/>
+  </g>
+
+  <!-- ============ Legend ============ -->
+  <g font-size="12" fill="#222">
+    <rect x="20" y="512" width="14" height="14" rx="3" fill="#F8D7E0" stroke="#222"/>
+    <text x="42" y="523">Input</text>
+    <rect x="130" y="512" width="14" height="14" rx="3" fill="#E3DEF7" stroke="#222"/>
+    <text x="152" y="523">Embedding</text>
+    <rect x="250" y="512" width="14" height="14" rx="3" fill="#FCDDB0" stroke="#222"/>
+    <text x="272" y="523">MLP</text>
+    <rect x="330" y="512" width="14" height="14" rx="3" fill="#F2F2F2" stroke="#222"/>
+    <text x="352" y="523">Shared</text>
+    <rect x="430" y="512" width="14" height="14" rx="3" fill="#CFE5F8" stroke="#222"/>
+    <text x="452" y="523">SIREN</text>
+    <rect x="520" y="512" width="14" height="14" rx="3" fill="#D2F0D6" stroke="#222"/>
+    <text x="542" y="523">Output</text>
+    <line x1="620" y1="519" x2="648" y2="519" stroke="#555" stroke-width="1.2" stroke-dasharray="5 4"/>
+    <text x="656" y="523">FiLM conditioning / optional</text>
+  </g>
+</svg>
