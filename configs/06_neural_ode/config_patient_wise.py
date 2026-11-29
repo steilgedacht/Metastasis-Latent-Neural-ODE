@@ -1,14 +1,17 @@
 import torch
 
+
 class Config:
-    """ Tracking parameters """
+    """Tracking parameters"""
+
     mlflow_tracking_uri = "http://127.0.0.1:5124"
     mlflow_experiment_name = "Lesion_ODE_Training"
-    mlflow_run_name = "ODE Patient-wise Model" 
-
+    mlflow_run_name = "ODE Patient-wise Model"
 
     """ Dataloading parameters """
-    batchsize = 64
+    batchsize = (
+        16  # measured on the free 6 GB GPU: 16 -> 4.5 GB, 18 -> 5.0 GB, 20 -> OOM
+    )
     num_workers = 7
     prefetch_factor = 2
     pin_memory = True
@@ -17,17 +20,25 @@ class Config:
     lesion_trajectories_with_more_than_n_scans = 6
     use_only_growing_lesions = True
 
-    # with that the same lesions can be in the same training batch
-    training_dataset_samples_duplication_factor = 20 
+    # samples per patient and epoch (one sample = one patient at one time point)
+    training_dataset_samples_duplication_factor = 20
+
+    # Patient files from experiments/12_patient-specific/prepare_yale_patient_wise.py
+    # share of samples drawn at a random time between two scans (background only)
+    interval_sample_fraction = 0.3
+    # share of the negatives taken from the lesion border (dilation <= dialation_iterations)
+    border_fraction = 0.5
 
     dialation_iterations = 1
     background_samples_proportion = 1
     from utils.dataloader_patient import PatientDataset
+
     train_dataset_class = PatientDataset
     from utils.dataloader_patient import (
         PatientValidationExtrapolationDataset,
         PatientValidationInterpolationDataset,
     )
+
     validation_extrapolation_dataset_class = PatientValidationExtrapolationDataset
     validation_interpolation_dataset_class = PatientValidationInterpolationDataset
     validation_crop_margin_mm = 10.0
@@ -36,10 +47,9 @@ class Config:
     # Disable to use each positive voxel at most once and fill with negatives.
     oversample_positive_samples = False
 
-
     """ Training parameters """
-    device = 'cuda' if torch.cuda.is_available() else 'cpu'
-    epochs = 1200
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    epochs = 350
     background_samples = 3000
     lr = 1e-4
     weight_decay = 1e-6
@@ -48,42 +58,43 @@ class Config:
     only_train = False
 
     from utils.loss_node import Loss_BCE_Dice_TV
-    
+
     # Dynamic class weighting based on ground truth imbalance
     # Automatically adapts pos_weight per batch from label class ratio
     use_dynamic_pos_weight = True
-    
+
     # Total Variation regularization for spatial smoothness
     use_total_variation_loss = True
     tv_loss_weight = 0.01
-    
+
     # Instantiate loss with dynamic weighting
     loss_fn = Loss_BCE_Dice_TV(
-        lambda_space=3e-3, 
+        lambda_space=3e-3,
         lambda_time=0.001,
         use_dynamic_pos_weight=use_dynamic_pos_weight,
     )
 
-
     """ Model parameters """
     from utils.model_neural_ode_translation import NeuralODETranslationINR
+
     model = NeuralODETranslationINR
     model_params = dict(
         patient_embed_dim=32,
         latent_dim=512,
         ode_hidden_dim=512,
         ode_layers=8,
-        ode_steps=16,        # mehr = genauer, aber langsamer/mehr Speicher (Backprop through time)
-        ode_method="rk4",    # oder "euler"
+        ode_steps=16,  # mehr = genauer, aber langsamer/mehr Speicher (Backprop through time)
+        ode_method="rk4",  # oder "euler"
         max_t=3650.0,
         spatial_hidden_dim=512,
         spatial_layers=10,
         num_fourier_frequencies=12,  # 0 = deaktiviert
     )
 
-
     model_save_name = "lesion_ode_model"
 
+    # Initialise from a saved model (None = random init); the architecture above must match
+    warm_start_model_uri = "mlflow-artifacts:/8/1419f95e706148bd8500ff6e811d39b5/artifacts/best_model/data/model.pth"
 
     """ Logging parameters """
     train_log_interval = 10
@@ -92,8 +103,9 @@ class Config:
     validation_interval = 5
     plot_validation_interval = 50
     print_loss_interval = 10
-    
+
     time_evolution_steps = 100
     time_evolution_side_length = 50
 
     full_size_side_length = 500
+
