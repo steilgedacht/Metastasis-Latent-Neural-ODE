@@ -16,6 +16,7 @@ import train_ode as lesion_training
 from utils.dataloader_patient import (
     PatientLesionCropExtrapolationDataset,
     PatientLesionCropInterpolationDataset,
+    patient_wise_root,
 )
 from utils.mri_dataloader import MRI_Dataloader
 
@@ -188,6 +189,9 @@ def main():
         if trajectories is None:
             raise RuntimeError("No lesion trajectories were loaded.")
         training_trajectories = trajectories
+        validation_protocol = getattr(config, "validation_protocol", "lesion")
+        data_root = patient_wise_root(validation_protocol)
+        print(f"Validation protocol: {validation_protocol} (training data {data_root})")
 
         # Prepared patient files (experiments/12_patient-specific/prepare_yale_patient_wise.py);
         # patients = the patients of the selected trajectories.
@@ -200,6 +204,7 @@ def main():
             samples_per_patient=config.training_dataset_samples_duplication_factor,
             interval_sample_fraction=getattr(config, "interval_sample_fraction", 0.3),
             border_fraction=getattr(config, "border_fraction", 0.5),
+            root=data_root,
         )
         train_loader = DataLoader(
             train_dataset,
@@ -214,6 +219,7 @@ def main():
         validation_kwargs = {
             "device": config.device,
             "crop_margin_mm": getattr(config, "validation_crop_margin_mm", 10.0),
+            "root": data_root,
         }
         valid_interpolation_dataset = PatientLesionCropInterpolationDataset(
             trajectories, **validation_kwargs
@@ -252,6 +258,7 @@ def main():
                 "dataset_size": len(train_dataset),
                 "loss_function": type(config.loss_fn).__name__,
                 "validation_crop_margin_mm": validation_kwargs["crop_margin_mm"],
+                "validation_protocol": validation_protocol,
                 **{
                     key: getattr(config, key)
                     for key in dir(config)

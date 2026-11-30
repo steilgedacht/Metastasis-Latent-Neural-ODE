@@ -23,6 +23,23 @@ from .paths import DatasetPaths
 
 PATIENT_WISE_ROOT = Path("data/further_datasets/yale_patient_wise")
 
+# Validation protocol -> prepared data (see prepare_yale_patient_wise.py --protocol)
+#   lesion:          only the evaluation lesion is hidden on its evaluation scans
+#   patient_cutoff:  the patient's scans from the first extrapolation date on and
+#                    the interpolation scans are dropped for all lesions
+PATIENT_WISE_ROOTS = {
+    "lesion": PATIENT_WISE_ROOT,
+    "patient_cutoff": Path("data/further_datasets/yale_patient_wise_cutoff"),
+}
+
+
+def patient_wise_root(validation_protocol="lesion"):
+    if validation_protocol not in PATIENT_WISE_ROOTS:
+        raise ValueError(
+            f"Unknown validation_protocol {validation_protocol!r}, use one of {sorted(PATIENT_WISE_ROOTS)}"
+        )
+    return str(PATIENT_WISE_ROOTS[validation_protocol])
+
 
 @lru_cache(maxsize=4)
 def load_patient_index(root=str(PATIENT_WISE_ROOT)):
@@ -30,13 +47,15 @@ def load_patient_index(root=str(PATIENT_WISE_ROOT)):
     if not path.exists():
         raise FileNotFoundError(
             f"{path} not found: run experiments/12_patient-specific/prepare_yale_patient_wise.py"
+            " (with --protocol patient_cutoff for the cutoff data)"
         )
     return json.loads(path.read_text())
 
 
 def patient_first_date(patient_id, root=str(PATIENT_WISE_ROOT)):
     """Time origin of a patient: its first scan (same as in the training files)."""
-    return datetime.strptime(load_patient_index(root)[patient_id]["dates"][0], "%Y-%m-%d")
+    entry = load_patient_index(root)[patient_id]
+    return datetime.strptime(entry.get("first_date", entry["dates"][0]), "%Y-%m-%d")
 
 
 def _segment(f, name, n):

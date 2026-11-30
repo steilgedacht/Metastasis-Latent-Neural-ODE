@@ -24,6 +24,12 @@ class Config:
     training_dataset_samples_duplication_factor = 20
 
     # Patient files from experiments/12_patient-specific/prepare_yale_patient_wise.py
+    # Validation protocol (which prepared data is trained on):
+    #   "lesion"          (default) only the evaluation lesion is hidden on its evaluation scans
+    #   "patient_cutoff"  no information from the evaluation dates of any lesion: the patient's
+    #                     scans from the first extrapolation date on and the interpolation scans
+    #                     are dropped for all lesions (needs: prepare_yale_patient_wise.py --protocol patient_cutoff)
+    validation_protocol = "lesion"
     # share of samples drawn at a random time between two scans (background only)
     interval_sample_fraction = 0.3
     # share of the negatives taken from the lesion border (dilation <= dialation_iterations)
@@ -54,6 +60,10 @@ class Config:
     lr = 1e-4
     weight_decay = 1e-6
     scheduler_eta_min = lr * 0.0001
+    # "cosine" (default if not set): one cosine decay over all epochs
+    # "cosine_warm_restarts": restarts after T_0 epochs, cycles grow by T_mult (25, 75, 225, ...),
+    #                         set with scheduler_params = dict(T_0=25, T_mult=3)
+    scheduler = "cosine"
     max_grad_norm_clip = 1.0
     only_train = False
 

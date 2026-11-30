@@ -8,6 +8,8 @@ import mlflow.pytorch
 from tqdm import tqdm
 from utils.mri_dataloader import MRI_Dataloader
 from utils.region_prior import attach_region_boxes
+from utils.compute_tracker import TrainingComputeTracker, samples_per_epoch
+from utils.schedulers import build_scheduler
 from utils.dataloader import LesionDataset, Validation_Extrapolation_LesionDataset, Validation_Interpolation_LesionDataset, Plotting_LesionDataset
 from utils.train_plotting import *
 from utils.gradient_logging import gradient_statistics
@@ -173,11 +175,7 @@ def train_inr(
         lr=config.lr, 
         weight_decay=config.weight_decay
     )
-    scheduler = optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, 
-        T_max=config.epochs, 
-        eta_min=config.scheduler_eta_min
-    )
+    scheduler = build_scheduler(optimizer, config)  # config.scheduler, default cosine
     criterion = config.loss_fn
 
     model.to(config.device)
@@ -185,6 +183,7 @@ def train_inr(
     previous_checkpoint_path = None
     
     global_step = epoch = 0
+    compute = TrainingComputeTracker(model)
 
     for epoch in range(1, config.epochs + 1):
         total_loss = 0
@@ -200,13 +199,18 @@ def train_inr(
 
             optimizer.zero_grad()
 
-            predictions = model(coords, patient_idx)
+            with compute.measure():
+                predictions = model(coords, patient_idx)
 
-            loss = criterion(predictions, labels, coords=coords if config.use_total_variation_loss else None)
+                loss = criterion(predictions, labels, coords=coords if config.use_total_variation_loss else None)
+
+                if loss.requires_grad: # only used for baseline models with no parameters
+                    loss.backward()
+            compute.update(n_samples=coords.shape[0], n_points=labels.numel())
+            compute.log_estimate(samples_per_epoch(train_loader), config.epochs)
             grad_metrics = {}
 
-            if loss.requires_grad: # only used for baseline models with no parameters
-                loss.backward()
+            if loss.requires_grad:
                 if i % config.train_log_interval == 0:
                     grad_metrics = gradient_statistics(model)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=config.max_grad_norm_clip) 
@@ -221,6 +225,7 @@ def train_inr(
                         "training_loss" : loss.item(),
                         **criterion.loss_to_report,
                         "wrongly_predicted_total_volume" : (predictions > 0.5).sum().item() - (labels > 0.5).sum().item(),
+                        **compute.metrics(),
                     },
                     step=global_step
                 )
@@ -274,6 +279,7 @@ def train_inr(
             print(f"Epoch {epoch+1}/{config.epochs}, Loss: {avg_loss:.6f}")
 
     # ==== Final Logging and Visualization ====
+    mlflow.log_metrics(compute.metrics(), step=global_step)
     
     mlflow.pytorch.log_model(
         model, 

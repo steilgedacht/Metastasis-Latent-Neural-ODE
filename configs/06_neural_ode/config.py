@@ -42,6 +42,10 @@ class Config:
     lr = 4e-4
     weight_decay = 1e-6
     scheduler_eta_min = lr * 0.0001
+    # "cosine_warm_restarts": restarts after T_0 epochs, cycles grow by T_mult (25, 75, 225, ...)
+    # "cosine" (default if not set): one cosine decay over all epochs
+    scheduler = "cosine_warm_restarts"
+    scheduler_params = dict(T_0=25, T_mult=3)
     max_grad_norm_clip = 1.0
     only_train = False
 

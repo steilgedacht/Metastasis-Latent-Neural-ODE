@@ -37,6 +37,8 @@ from utils.dataloader_point_lstm import (
     point_lstm_collate,
 )
 from utils.grid_validation import evaluator_from_config, grid_validation_metrics
+from utils.compute_tracker import TrainingComputeTracker, samples_per_epoch
+from utils.schedulers import build_scheduler
 from utils.mri_dataloader import MRI_Dataloader
 from utils.paths import DatasetPaths
 from utils.train_plotting_point_lstm import plot_point_lstm_time_evolution
@@ -262,12 +264,11 @@ def plot_time_evolutions(model, trajectories, dataset, config, epoch, final_side
 def train(model, train_loader, valid_interpolation_loader, valid_extrapolation_loader, config,
           plotting_trajectories=()):
     optimizer = optim.AdamW(model.parameters(), lr=config.lr, weight_decay=config.weight_decay)
-    scheduler = optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=config.epochs, eta_min=config.scheduler_eta_min
-    )
+    scheduler = build_scheduler(optimizer, config)  # config.scheduler, default cosine
     criterion = config.loss_fn
     model.to(config.device)
     global_step, losses = 0, []
+    compute = TrainingComputeTracker(model)
 
     for epoch in range(1, config.epochs + 1):
         model.train()
@@ -276,9 +277,12 @@ def train(model, train_loader, valid_interpolation_loader, valid_extrapolation_l
                              desc=f"Epoch {epoch}/{config.epochs}"):
             batch = batch_to_device(batch, config.device)
             optimizer.zero_grad(set_to_none=True)
-            logits = model(batch["coords"], batch["patient_idx"], batch["history"], sdf=batch["sdf"])
-            loss = criterion(logits, batch["labels"])
-            loss.backward()
+            with compute.measure():
+                logits = model(batch["coords"], batch["patient_idx"], batch["history"], sdf=batch["sdf"])
+                loss = criterion(logits, batch["labels"])
+                loss.backward()
+            compute.update(n_samples=batch["coords"].shape[0], n_points=batch["labels"].numel())
+            compute.log_estimate(samples_per_epoch(train_loader), config.epochs)
             grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), config.max_grad_norm_clip)
             optimizer.step()
             total_loss += loss.item()
@@ -289,6 +293,7 @@ def train(model, train_loader, valid_interpolation_loader, valid_extrapolation_l
                     **criterion.loss_to_report,
                     "grad_norm": float(grad_norm),
                     "training_hard_dice": hard_dice(logits.detach(), batch["labels"]),
+                    **compute.metrics(),
                 }
                 if model.use_sdf_prior:
                     metrics["sdf_prior_gain"] = float(model.sdf_prior_gain.detach())
@@ -320,6 +325,7 @@ def train(model, train_loader, valid_interpolation_loader, valid_extrapolation_l
                     plot_time_evolutions(model, plotting_trajectories,
                                          valid_extrapolation_loader.dataset, config, epoch)
 
+    mlflow.log_metrics(compute.metrics(), step=global_step)
     mlflow.pytorch.log_model(model, name=config.model_save_name, serialization_format="pickle")
     plot_time_evolutions(model, plotting_trajectories, valid_extrapolation_loader.dataset,
                          config, config.epochs, final_side_length=True)
