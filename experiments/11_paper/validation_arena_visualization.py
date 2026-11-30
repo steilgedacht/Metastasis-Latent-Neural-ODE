@@ -30,7 +30,9 @@ METRIC_NAMES = sorted(
     key=len,
     reverse=True,
 )
-EVAL_NAMES = ["embedding_trajectory", "interpolation", "extrapolation"]
+# Longer names first: "node_embedding_extrapolation" must match
+# embedding_extrapolation (method "node"), not extrapolation.
+EVAL_NAMES = ["embedding_trajectory", "embedding_extrapolation", "interpolation", "extrapolation"]
 
 # Display names, in plot order: models first, then baselines.
 METHOD_LABELS = {
@@ -229,7 +231,7 @@ if df.empty:
 multi = df["run"].nunique() > 1
 df["method_label"] = df["method"].map(method_label)
 EVAL_ORDER = {
-    "eval": ["interpolation", "extrapolation", "embedding_trajectory"],
+    "eval": ["interpolation", "extrapolation", "embedding_trajectory", "embedding_extrapolation"],
     "method_label": [method_label(m) for m in method_order(df["method"].unique())],
 }
 
@@ -249,12 +251,14 @@ for _, r in runs_raw.iterrows():
 if model_rows:
     st.dataframe(pd.DataFrame(model_rows), width="stretch", hide_index=True)
 st.caption(
-    "embedding_trajectory: new-lesion test on YG_69FMUN9PHHKE_2 (never trained, same "
-    "protocol as new_patient_fit.py). INR / Neural ODE / LSTM fit only an embedding "
-    "(frozen network) on its first scans and are scored on the last 2 held-out scans. "
-    "The Point-LSTM needs no fitting: it predicts the held-out scans from the same first "
-    "scans. Baselines copy (or dilate) the last of those scans. Runs before this change "
-    "used YG_WCONBI42RLEZ_1 (a training lesion) and scored every scan."
+    "New-lesion tests (same protocol as new_patient_fit.py, utils/new_lesion_fit.py) on "
+    "YG_69FMUN9PHHKE_2 (never trained) and the PROTEAS lesions, growth phase only. "
+    "embedding_trajectory = fit quality: INR / Neural ODE / LSTM fit only an embedding "
+    "(frozen network) on ALL scans of the lesion and are scored on those same scans. "
+    "embedding_extrapolation: fitted on every scan except the last one, the last one is "
+    "predicted; the Point-LSTM (no fitting) predicts it from the same scans and the "
+    "baselines copy or dilate (mm growth) the last fitted scan. Older runs used other "
+    "definitions (held-out scans for embedding_trajectory, a single lesion before that)."
 )
 
 

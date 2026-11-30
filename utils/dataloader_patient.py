@@ -1,560 +1,335 @@
+"""Patient-wise datasets built on the prepared files of
+experiments/12_patient-specific/prepare_yale_patient_wise.py
+(data/further_datasets/yale_patient_wise, format described there).
+
+Time is always "days since the patient's first scan" (index.json), in training,
+validation and plotting (see patient_first_date).
+"""
 from datetime import datetime
+from functools import lru_cache
 import json
 from pathlib import Path
 
 import nibabel as nib
 import numpy as np
-from scipy.ndimage import binary_dilation
 from torch.utils.data import Dataset
 
 from .dataloader import (
-    LesionDataset,
     Validation_Extrapolation_LesionDataset,
     Validation_Interpolation_LesionDataset,
     Plotting_LesionDataset,
 )
 from .paths import DatasetPaths
 
+PATIENT_WISE_ROOT = Path("data/further_datasets/yale_patient_wise")
 
-class PatientDataset(LesionDataset):
-    """Sample a patient-level union of the patient's lesion masks.
 
-    The dataset groups the supplied trajectories by patient, selects a
-    training date, and overlays every supplied lesion available on that date.
-    Background samples exclude each absent lesion's union across its scans.
-    Items have the same ``(coords, labels, patient_idx)`` format as
-    :class:`LesionDataset`.
+@lru_cache(maxsize=4)
+def load_patient_index(root=str(PATIENT_WISE_ROOT)):
+    path = Path(root) / "index.json"
+    if not path.exists():
+        raise FileNotFoundError(
+            f"{path} not found: run experiments/12_patient-specific/prepare_yale_patient_wise.py"
+        )
+    return json.loads(path.read_text())
+
+
+def patient_first_date(patient_id, root=str(PATIENT_WISE_ROOT)):
+    """Time origin of a patient: its first scan (same as in the training files)."""
+    return datetime.strptime(load_patient_index(root)[patient_id]["dates"][0], "%Y-%m-%d")
+
+
+def _segment(f, name, n):
+    off = f[name + "_off"]
+    return f[name + "_idx"][off[n]:off[n + 1]]
+
+
+def _segment_dist(f, name, n):
+    off = f[name + "_off"]
+    return f[name + "_dist"][off[n]:off[n + 1]]
+
+
+class PatientDataset(Dataset):
+    """One item = one patient at one time point, all of its lesions at once.
+
+    With probability ``1 - interval_sample_fraction`` a scan is drawn: positives
+    are the labelled lesion voxels, negatives come from the dilated border
+    (distance <= dialation_iterations) and from the remaining background.
+    Otherwise a random time strictly inside an interval between two scans is
+    drawn and only background is sampled, outside the regions where a lesion
+    may be (see the prepare script).
+    Validation lesions and untracked segmentations are never sampled.
+
+    Items: ``coords (N, 4) float32 [x, y, z in 10 cm, t in days]``,
+    ``labels (N,) float32``, ``patient embedding id``; N = 2 * (background_samples // 2).
     """
 
     def __init__(
         self,
-        trajectories,
+        trajectories=None,
         device="cuda",
         dialation_iterations=5,
         background_samples=3000,
         oversample_positive_samples=True,
+        patients=None,
+        patient_selection="lesionwise",
+        samples_per_patient=1,
+        interval_sample_fraction=0.3,
+        border_fraction=0.5,
+        cache_patients=True,
+        root=str(PATIENT_WISE_ROOT),
     ):
-        super().__init__(
-            trajectories,
-            device=device,
-            dialation_iterations=dialation_iterations,
-            background_samples=background_samples,
-            oversample_positive_samples=oversample_positive_samples,
-        )
+        """
+        patients:           explicit patient ids. Otherwise the patients of
+                            ``trajectories`` if given, else ``patient_selection``:
+                            "lesionwise" (patients of the lesion-wise training) or "all".
+        samples_per_patient: items per patient per epoch.
+        """
+        self.device = device
+        self.root = Path(root)
+        self.index = load_patient_index(str(root))
+        self.dialation_iterations = int(dialation_iterations)
+        self.n_samples = 2 * (int(background_samples) // 2)
+        self.oversample_positive_samples = oversample_positive_samples
+        self.interval_sample_fraction = float(interval_sample_fraction)
+        self.border_fraction = float(border_fraction)
+        self.samples_per_patient = int(samples_per_patient)
+        self.cache_patients = cache_patients
+        self._cache = {}
 
-        grouped = {}
-        for trajectory in trajectories:
-            grouped.setdefault(trajectory.patient_id, []).append(trajectory)
+        with open(DatasetPaths().patient_to_idx(), "r") as file:
+            self.patient_to_idx = json.load(file)
 
-        self.patient_trajectories = {}
-        for patient_id, patient_trajectories in grouped.items():
-            unique_trajectories = {}
-            for trajectory in patient_trajectories:
-                unique_trajectories.setdefault(trajectory.label_id, trajectory)
-            self.patient_trajectories[patient_id] = list(unique_trajectories.values())
+        if patients is None and trajectories is not None:
+            patients = {trj.patient_id for trj in trajectories}
+        if patients is None:
+            if patient_selection == "all":
+                patients = self.index.keys()
+            elif patient_selection == "lesionwise":
+                patients = [p for p, e in self.index.items() if e["in_lesionwise_training"]]
+            else:
+                raise ValueError(f"Unknown patient_selection: {patient_selection}")
+        missing = sorted(set(patients) - set(self.index))
+        if missing:
+            raise ValueError(f"Patients without prepared file: {missing[:5]} ({len(missing)})")
+        self.patient_ids = sorted(patients)
+        if not self.patient_ids:
+            raise ValueError("No patients selected.")
 
-        self.patient_ids = sorted(self.patient_trajectories.keys())
-        self._lesion_union_cache: dict[
-            tuple[str, int], tuple[np.ndarray, np.ndarray]
-        ] = {}
-
+    # ------------------------------------------------------------------
     def __len__(self):
-        return len(self.patient_ids)
+        return len(self.patient_ids) * self.samples_per_patient
 
-    def get_embedding_id(self, trj):
-        return np.int64(self.patient_to_idx[trj.patient_id])
+    def get_embedding_id(self, patient):
+        patient_id = patient if isinstance(patient, str) else patient.patient_id
+        return np.int64(self.patient_to_idx[patient_id])
 
-    def _training_dates(self, patient_id, trajectories):
-        training_dates = set()
-        held_out_dates = set()
+    def max_embedding_id(self):
+        return max(int(self.get_embedding_id(p)) for p in self.patient_ids)
 
-        for trj in trajectories:
-            dates = [
-                str(date)
-                for date in (
-                    trj.allowed_dates if hasattr(trj, "allowed_dates") else trj.dates
-                )
-            ]
-            lesion_id = f"{trj.patient_id}_{trj.label_id}"
-            if lesion_id in self.validation_samples:
-                validation = self.validation_samples[lesion_id]
-                extrapolation_dates = {
-                    str(date) for date in validation["extrapolation_dates"]
-                }
-                held_out_dates.update(extrapolation_dates)
-                interpolation_index = int(validation["interpolation"])
-                if not 0 <= interpolation_index < len(dates):
-                    raise ValueError(
-                        f"Invalid interpolation index for lesion {lesion_id}."
-                    )
-                held_out_dates.add(dates[interpolation_index])
-                training_dates.update(
-                    date for date in dates if date not in extrapolation_dates
-                )
-            else:
-                training_dates.update(dates)
+    def _load(self, patient_id):
+        if patient_id in self._cache:
+            return self._cache[patient_id]
+        with np.load(self.root / "patients" / f"{patient_id}.npz") as f:
+            data = {k: f[k] for k in f.files}
+        shape = tuple(int(s) for s in data["shape"])
+        affine = data["affine"]
+        center_voxel = (np.asarray(shape) - 1) / 2.0
+        data["_shape"] = shape
+        data["_n_voxels"] = int(np.prod(shape))
+        data["_center"] = affine[:3, :3] @ center_voxel + affine[:3, 3]
+        if self.cache_patients:
+            self._cache[patient_id] = data
+        return data
 
-        dates = sorted(training_dates - held_out_dates)
-        if not dates:
-            raise ValueError(
-                f"Patient {patient_id} has no training dates after validation "
-                "dates are excluded."
-            )
-        return dates
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _in_sorted(values, sorted_set):
+        if len(sorted_set) == 0:
+            return np.zeros(len(values), bool)
+        pos = np.searchsorted(sorted_set, values)
+        pos[pos == len(sorted_set)] = 0
+        return sorted_set[pos] == values
 
-    def _load_lesion_union(self, trj) -> tuple[np.ndarray, np.ndarray]:
-        cache_key = (trj.patient_id, trj.label_id)
-        if cache_key in self._lesion_union_cache:
-            return self._lesion_union_cache[cache_key]
+    def _random_background(self, n, n_voxels, forbidden):
+        """n linear indices drawn uniformly outside the (sorted) forbidden sets."""
+        out, have = [], 0
+        while have < n:
+            draw = np.random.randint(0, n_voxels, size=int((n - have) * 1.2) + 16)
+            keep = np.ones(len(draw), bool)
+            for f in forbidden:
+                keep &= ~self._in_sorted(draw, f)
+            draw = draw[keep][: n - have]
+            out.append(draw)
+            have += len(draw)
+        return np.concatenate(out) if out else np.empty(0, np.int64)
 
-        lesion_union = None
-        reference_affine = None
-        for date in sorted({str(date) for date in trj.dates}):
-            mask_path = Path(trj.path).parent / date / "trajectory.nii.gz"
-            image = nib.load(str(mask_path))
-            lesion_mask = np.isin(image.get_fdata(), [trj.label_id])
+    def _negatives(self, n, border_idx, border_dist, n_voxels, forbidden):
+        border = border_idx[border_dist <= self.dialation_iterations]
+        n_border = min(int(round(n * self.border_fraction)), len(border))
+        chosen = border[np.random.choice(len(border), n_border, replace=False)] if n_border else np.empty(0, np.int64)
+        return np.concatenate([chosen.astype(np.int64), self._random_background(n - n_border, n_voxels, forbidden)])
 
-            if lesion_union is None:
-                lesion_union = lesion_mask
-                reference_affine = image.affine
-                continue
-
-            if lesion_mask.shape != lesion_union.shape:
-                raise ValueError(
-                    f"Label shape mismatch for lesion {cache_key} on {date}."
-                )
-            if reference_affine is None or not np.allclose(
-                image.affine, reference_affine
-            ):
-                raise ValueError(
-                    f"Label affine mismatch for lesion {cache_key} on {date}."
-                )
-            np.logical_or(lesion_union, lesion_mask, out=lesion_union)
-
-        if lesion_union is None:
-            raise ValueError(f"No lesion masks found for lesion {cache_key}.")
-
-        if reference_affine is None:
-            raise ValueError(f"No lesion affine found for lesion {cache_key}.")
-
-        self._lesion_union_cache[cache_key] = (lesion_union, reference_affine)
-        return lesion_union, reference_affine
-
-    def _load_patient_labels(
-        self, patient_id, selected_date, trajectories
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        labels_union = None
-        unavailable_union = None
-        reference_affine = None
-
-        for trj in trajectories:
-            lesion_union, lesion_affine = self._load_lesion_union(trj)
-            trajectory_dates = {
-                str(date)
-                for date in (
-                    trj.allowed_dates if hasattr(trj, "allowed_dates") else trj.dates
-                )
-            }
-
-            if unavailable_union is None:
-                unavailable_union = np.zeros_like(lesion_union)
-                reference_affine = lesion_affine
-            elif lesion_union.shape != unavailable_union.shape:
-                raise ValueError(
-                    f"Label shape mismatch for patient {patient_id} on "
-                    f"{selected_date}."
-                )
-            elif reference_affine is None or not np.allclose(
-                lesion_affine, reference_affine
-            ):
-                raise ValueError(
-                    f"Label affine mismatch for patient {patient_id} on "
-                    f"{selected_date}."
-                )
-
-            if selected_date not in trajectory_dates:
-                np.logical_or(unavailable_union, lesion_union, out=unavailable_union)
-                continue
-
-            mask_path = Path(trj.path).parent / selected_date / "trajectory.nii.gz"
-            image = nib.load(str(mask_path))
-            lesion_labels = np.isin(image.get_fdata(), [trj.label_id])
-
-            if lesion_labels.shape != lesion_union.shape:
-                raise ValueError(
-                    f"Label shape mismatch for lesion "
-                    f"{trj.patient_id}_{trj.label_id} on {selected_date}."
-                )
-            if not np.allclose(image.affine, lesion_affine):
-                raise ValueError(
-                    f"Label affine mismatch for lesion "
-                    f"{trj.patient_id}_{trj.label_id} on {selected_date}."
-                )
-
-            if labels_union is None:
-                labels_union = np.zeros_like(lesion_labels)
-            elif lesion_labels.shape != labels_union.shape:
-                raise ValueError(
-                    f"Label shape mismatch for patient {patient_id} on "
-                    f"{selected_date}."
-                )
-            if reference_affine is None or not np.allclose(
-                image.affine, reference_affine
-            ):
-                raise ValueError(
-                    f"Label affine mismatch for patient {patient_id} on "
-                    f"{selected_date}."
-                )
-            np.logical_or(labels_union, lesion_labels, out=labels_union)
-
-            if not np.any(lesion_labels):
-                np.logical_or(unavailable_union, lesion_union, out=unavailable_union)
-
-        if (
-            labels_union is None
-            or unavailable_union is None
-            or reference_affine is None
-        ):
-            raise ValueError(
-                f"No lesion masks found for patient {patient_id} on {selected_date}."
-            )
-        return labels_union, unavailable_union, reference_affine
-
-    def _prepare_patient_data(self, patient_id, selected_date, trajectories):
-        labels, unavailable_union, affine = self._load_patient_labels(
-            patient_id, selected_date, trajectories
-        )
-        sampleable_positive = labels & ~unavailable_union
-        positive_voxels = np.argwhere(sampleable_positive)
-
-        target_positive_count = self.max_samples // 2
-        target_sample_count = 2 * target_positive_count
-        if len(positive_voxels) == 0:
-            positive_count = 0
+    def _scan_sample(self, f, s):
+        pos = _segment(f, "scan_pos", s)
+        target_pos = self.n_samples // 2
+        if len(pos) == 0:
+            n_pos = 0
         elif self.oversample_positive_samples:
-            positive_count = target_positive_count
+            n_pos = target_pos
         else:
-            positive_count = min(len(positive_voxels), target_positive_count)
+            n_pos = min(len(pos), target_pos)
+        pos_idx = pos[np.random.choice(len(pos), n_pos, replace=n_pos > len(pos))] if n_pos else np.empty(0, np.int64)
+        neg_idx = self._negatives(
+            self.n_samples - n_pos,
+            _segment(f, "scan_border", s), _segment_dist(f, "scan_border", s),
+            f["_n_voxels"], (pos, _segment(f, "scan_ignore", s)),
+        )
+        idx = np.concatenate([pos_idx.astype(np.int64), neg_idx])
+        labels = np.concatenate([np.ones(n_pos, np.float32), np.zeros(len(neg_idx), np.float32)])
+        return idx, labels, float(f["days"][s])
 
-        negative_count = target_sample_count - positive_count
-        sampleable_background = ~labels & ~unavailable_union
-        negative_voxels = np.argwhere(sampleable_background)
-        if negative_count and len(negative_voxels) == 0:
-            raise ValueError(
-                f"Patient {patient_id} has no sampleable background voxels on "
-                f"{selected_date}."
-            )
+    def _interval_sample(self, f, k):
+        d0, d1 = float(f["days"][k]), float(f["days"][k + 1])
+        t = np.random.uniform(d0, d1)
+        while (t <= d0 or t >= d1) and d1 - d0 > 1e-6:  # strictly inside the interval
+            t = np.random.uniform(d0, d1)
+        idx = self._negatives(
+            self.n_samples,
+            _segment(f, "interval_border", k), _segment_dist(f, "interval_border", k),
+            f["_n_voxels"], (_segment(f, "interval_forbid", k),),
+        )
+        return idx, np.zeros(len(idx), np.float32), t
 
-        positive_indices = positive_voxels
-        if positive_count:
-            positive_indices = positive_voxels[
-                np.random.choice(
-                    len(positive_voxels),
-                    size=positive_count,
-                    replace=self.oversample_positive_samples,
-                )
-            ]
+    def _to_coords(self, f, idx, t):
+        voxels = np.stack(np.unravel_index(idx, f["_shape"]), axis=1).astype(np.float64)
+        physical = voxels @ f["affine"][:3, :3].T + f["affine"][:3, 3]
+        spatial = (physical - f["_center"]) / 100.0
+        return np.column_stack([spatial, np.full(len(idx), t)]).astype(np.float32)
 
-        negative_indices = np.empty((0, 3), dtype=np.int64)
-        if negative_count:
-            border = np.logical_and(
-                binary_dilation(labels, iterations=self.dialation_iterations),
-                sampleable_background,
-            )
-            border_voxels = np.argwhere(border)
-            border_count = min(negative_count // 2, len(border_voxels))
-            if border_count:
-                border_indices = border_voxels[
-                    np.random.choice(len(border_voxels), size=border_count, replace=False)
-                ]
+    def sample(self, patient_id, scan=None, interval=None):
+        """Draw one sample; `scan` / `interval` force a scan or an interval index."""
+        f = self._load(patient_id)
+        n_scans = len(f["days"])
+        if scan is None and interval is None:
+            if n_scans > 1 and np.random.rand() < self.interval_sample_fraction:
+                interval = np.random.randint(n_scans - 1)
             else:
-                border_indices = np.empty((0, 3), dtype=np.int64)
+                scan = np.random.randint(n_scans)
+        if scan is not None:
+            idx, labels, t = self._scan_sample(f, scan)
+        else:
+            idx, labels, t = self._interval_sample(f, interval)
+        perm = np.random.permutation(len(idx))
+        return self._to_coords(f, idx[perm], t), labels[perm]
 
-            remaining_count = negative_count - border_count
-            background_indices = negative_voxels[
-                np.random.choice(
-                    len(negative_voxels), size=remaining_count, replace=True
-                )
-            ]
-            negative_indices = np.concatenate(
-                [border_indices, background_indices], axis=0
-            )
-
-        voxel_indices = np.concatenate([positive_indices, negative_indices], axis=0)
-        sample_labels = np.concatenate(
-            [
-                np.ones(len(positive_indices), dtype=np.float32),
-                np.zeros(len(negative_indices), dtype=np.float32),
-            ]
-        )
-
-        i, j, k = voxel_indices.T
-        homogeneous_indices = np.column_stack(
-            [voxel_indices, np.ones(len(voxel_indices), dtype=voxel_indices.dtype)]
-        )
-        physical_coords = (affine @ homogeneous_indices.T).T[:, :3]
-        volume_center_voxel = (np.asarray(labels.shape) - 1) / 2.0
-        volume_center_physical = (
-            affine[:3, :3] @ volume_center_voxel + affine[:3, 3]
-        )
-        spatial_coords = (physical_coords - volume_center_physical) / 100.0
-
-        first_date = min(
-            datetime.strptime(str(date), "%Y-%m-%d")
-            for trj in trajectories
-            for date in trj.dates
-        )
-        time_point = (datetime.strptime(selected_date, "%Y-%m-%d") - first_date).days
-        coords = np.column_stack(
-            [spatial_coords, np.full(len(i), time_point, dtype=np.float32)]
-        ).astype(np.float32)
-
-        permutation = np.random.permutation(len(sample_labels))
-        return coords[permutation], sample_labels[permutation]
-
-    def __getitem__(self, idx):
-        patient_id = self.patient_ids[idx]
-        trajectories = self.patient_trajectories[patient_id]
-        dates = self._training_dates(patient_id, trajectories) # we get the training dates that are not used for validation for that patient 
-        selected_date = str(np.random.choice(dates))
-        coords, labels = self._prepare_patient_data(
-            patient_id, selected_date, trajectories
-        )
-        return coords, labels, self.get_embedding_id(trajectories[0])
+    def __getitem__(self, item):
+        patient_id = self.patient_ids[item % len(self.patient_ids)]
+        coords, labels = self.sample(patient_id)
+        return coords, labels, self.get_embedding_id(patient_id)
 
 
+# ---------------------------------------------------------------------------
+# Validation / plotting
+# ---------------------------------------------------------------------------
 class PatientValidationExtrapolationDataset(Validation_Extrapolation_LesionDataset):
-    """Validation dataset using the compact patient IDs used in training."""
+    """Sampled lesion-wise validation with patient embedding ids (legacy)."""
 
     def get_embedding_id(self, trj):
         return np.int64(self.patient_to_idx[trj.patient_id])
 
 
 class PatientValidationInterpolationDataset(Validation_Interpolation_LesionDataset):
-    """Validation dataset using the compact patient IDs used in training."""
+    """Sampled lesion-wise validation with patient embedding ids (legacy)."""
 
     def get_embedding_id(self, trj):
         return np.int64(self.patient_to_idx[trj.patient_id])
 
 
 class PatientPlottingDataset(Plotting_LesionDataset):
-    """Plotting trajectories with the compact patient IDs used in training."""
-
     def get_embedding_id(self, trj):
         return np.int64(self.patient_to_idx[trj.patient_id])
 
 
 class PatientLesionCropValidationDataset(Dataset):
-    """Evaluate densely in a target-lesion ROI, excluding other labeled lesions."""
+    """Evaluate densely in a crop around a validation lesion, at its held-out
+    scans. Voxels of other labelled lesions in the crop are left out.
+    Time = days since the patient's first scan, as in PatientDataset."""
 
-    def __init__(
-        self,
-        trajectories,
-        validation_mode,
-        device="cuda",
-        crop_margin_mm=10.0,
-    ):
-        self.device = device
-        with open(DatasetPaths().patient_to_idx(), "r") as file:
-            self.patient_to_idx = json.load(file)
-        with open(DatasetPaths().validation_samples(), "r") as file:
-            validation_samples = json.load(file)
-        self.validation_samples = {
-            f"{sample['Patient']}_{sample['Lesion']}": sample
-            for sample in validation_samples
-        }
-
+    def __init__(self, trajectories, validation_mode, device="cuda", crop_margin_mm=10.0,
+                 root=str(PATIENT_WISE_ROOT)):
         if validation_mode not in {"interpolation", "extrapolation"}:
             raise ValueError(f"Unknown validation mode: {validation_mode}")
         if not np.isfinite(crop_margin_mm) or crop_margin_mm < 0:
             raise ValueError("crop_margin_mm must be a finite non-negative value.")
-
+        self.device = device
+        self.root = root
         self.validation_mode = validation_mode
         self.crop_margin_mm = float(crop_margin_mm)
-        self._lesion_union_cache = {}
-        self._patient_first_dates = {}
-        self.trajectories = []
+        with open(DatasetPaths().patient_to_idx(), "r") as file:
+            self.patient_to_idx = json.load(file)
+        with open(DatasetPaths().validation_samples(), "r") as file:
+            validation_samples = {f"{s['Patient']}_{s['Lesion']}": s for s in json.load(file)}
 
+        self.trajectories = []
+        seen = set()
         for trj in trajectories:
             lesion_id = f"{trj.patient_id}_{trj.label_id}"
-            if lesion_id not in self.validation_samples:
+            if lesion_id not in validation_samples or lesion_id in seen:
                 continue
-            validation = self.validation_samples[lesion_id]
+            seen.add(lesion_id)
+            validation = validation_samples[lesion_id]
             if validation_mode == "interpolation":
-                dates = list(
-                    trj.allowed_dates if hasattr(trj, "allowed_dates") else trj.dates
-                )
-                interpolation_index = int(validation["interpolation"])
-                if not 0 <= interpolation_index < len(dates):
-                    raise ValueError(
-                        f"Invalid interpolation index for lesion {lesion_id}."
-                    )
-                self.trajectories.append(
-                    (-1, str(dates[interpolation_index]), trj)
-                )
+                dates = list(trj.allowed_dates if hasattr(trj, "allowed_dates") else trj.dates)
+                i = int(validation["interpolation"])
+                if i < 0:
+                    continue  # -1 = no interpolation scan
+                if i >= len(dates):
+                    raise ValueError(f"Invalid interpolation index for lesion {lesion_id}.")
+                self.trajectories.append((-1, str(dates[i]), trj))
             else:
-                extrapolation_days = validation["extrapolation_T_minus"]
-                extrapolation_dates = validation["extrapolation_dates"]
-                if len(extrapolation_days) != len(extrapolation_dates):
-                    raise ValueError(
-                        f"Extrapolation day/date counts differ for lesion {lesion_id}."
-                    )
-                self.trajectories.extend(
-                    (int(days), str(date), trj)
-                    for days, date in zip(
-                        extrapolation_days,
-                        extrapolation_dates,
-                    )
-                )
-
-        for patient_id in {trj.patient_id for _, _, trj in self.trajectories}:
-            patient_trajectories = [
-                trj for trj in trajectories if trj.patient_id == patient_id
-            ]
-            self._patient_first_dates[patient_id] = min(
-                datetime.strptime(str(date), "%Y-%m-%d")
-                for trj in patient_trajectories
-                for date in trj.dates
-            )
+                days, dates = validation["extrapolation_T_minus"], validation["extrapolation_dates"]
+                if len(days) != len(dates):
+                    raise ValueError(f"Extrapolation day/date counts differ for lesion {lesion_id}.")
+                self.trajectories.extend((int(d), str(date), trj) for d, date in zip(days, dates))
 
     def __len__(self):
         return len(self.trajectories)
 
-    def _load_lesion_union(self, trj):
-        cache_key = (trj.patient_id, trj.label_id)
-        if cache_key in self._lesion_union_cache:
-            return self._lesion_union_cache[cache_key]
-
-        lesion_union: np.ndarray | None = None
-        reference_affine: np.ndarray | None = None
-        for date in sorted({str(date) for date in trj.dates}):
-            image = nib.Nifti1Image.from_filename(
-                str(Path(trj.path).parent / date / "trajectory.nii.gz")
-            )
-            image_affine = image.affine
-            if image_affine is None:
-                raise ValueError(
-                    f"Missing affine for lesion {cache_key} on {date}."
-                )
-            lesion_mask = np.isin(image.get_fdata(), [trj.label_id])
-
-            if lesion_union is None:
-                lesion_union = lesion_mask
-                reference_affine = image_affine
-                continue
-            if lesion_mask.shape != lesion_union.shape:
-                raise ValueError(
-                    f"Label shape mismatch for lesion {cache_key} on {date}."
-                )
-            if reference_affine is None:
-                raise ValueError(f"Missing reference affine for lesion {cache_key}.")
-            if not np.allclose(image_affine, reference_affine):
-                raise ValueError(
-                    f"Label affine mismatch for lesion {cache_key} on {date}."
-                )
-            np.logical_or(lesion_union, lesion_mask, out=lesion_union)
-
-        if lesion_union is None or reference_affine is None:
-            raise ValueError(f"No lesion masks found for lesion {cache_key}.")
-
-        self._lesion_union_cache[cache_key] = (lesion_union, reference_affine)
-        return lesion_union, reference_affine
-
-    def __getitem__(self, idx):
-        days_from_extrapolation, selected_date, trj = self.trajectories[idx]
-        image = nib.Nifti1Image.from_filename(
-            str(Path(trj.path).parent / selected_date / "trajectory.nii.gz")
-        )
-        image_affine = image.affine
-        if image_affine is None:
-            raise ValueError(
-                f"Missing affine for lesion "
-                f"{trj.patient_id}_{trj.label_id} on {selected_date}."
-            )
-        volume = image.get_fdata()
-        target_mask = np.isin(volume, [trj.label_id])
-        lesion_union, union_affine = self._load_lesion_union(trj)
-
-        if volume.shape != lesion_union.shape:
-            raise ValueError(
-                f"Label shape mismatch for lesion "
-                f"{trj.patient_id}_{trj.label_id} on {selected_date}."
-            )
-        if not np.allclose(image_affine, union_affine):
-            raise ValueError(
-                f"Label affine mismatch for lesion "
-                f"{trj.patient_id}_{trj.label_id} on {selected_date}."
-            )
-
-        roi_mask = target_mask if np.any(target_mask) else lesion_union
-        roi_voxels = np.argwhere(roi_mask)
-        if len(roi_voxels) == 0:
-            raise ValueError(
-                f"Cannot define an evaluation crop for lesion "
-                f"{trj.patient_id}_{trj.label_id}: it is absent from all scans."
-            )
-
-        spacing = np.linalg.norm(image_affine[:3, :3], axis=0)
-        if np.any(spacing <= 0):
-            raise ValueError(
-                f"Invalid voxel spacing for lesion "
-                f"{trj.patient_id}_{trj.label_id}."
-            )
-        padding = np.ceil(self.crop_margin_mm / spacing).astype(np.int64)
-        crop_start = np.maximum(roi_voxels.min(axis=0) - padding, 0)
-        crop_stop = np.minimum(
-            roi_voxels.max(axis=0) + padding + 1, np.asarray(volume.shape)
-        )
-        crop_slices = tuple(
-            slice(int(start), int(stop))
-            for start, stop in zip(crop_start, crop_stop)
-        )
-
-        crop_volume = volume[crop_slices]
-        cropped_labels = target_mask[crop_slices]
-        evaluation_mask = (crop_volume == 0) | cropped_labels
-        if not np.any(evaluation_mask):
-            raise ValueError(
-                f"Evaluation crop for lesion "
-                f"{trj.patient_id}_{trj.label_id} on {selected_date} "
-                "contains no target or background voxels."
-            )
-
-        local_voxels = np.indices(cropped_labels.shape, dtype=np.int64)
-        voxel_indices = local_voxels.reshape(3, -1).T + crop_start
-        voxel_indices = voxel_indices[evaluation_mask.reshape(-1)]
-        homogeneous_indices = np.column_stack(
-            [voxel_indices, np.ones(len(voxel_indices), dtype=np.int64)]
-        )
-        physical_coords = (image_affine @ homogeneous_indices.T).T[:, :3]
-        volume_center_voxel = (np.asarray(volume.shape) - 1) / 2.0
-        volume_center_physical = (
-            image_affine[:3, :3] @ volume_center_voxel + image_affine[:3, 3]
-        )
-        spatial_coords = (physical_coords - volume_center_physical) / 100.0
-
-        first_date = self._patient_first_dates[trj.patient_id]
-        time_point = (
-            datetime.strptime(selected_date, "%Y-%m-%d") - first_date
-        ).days
-        coords = np.column_stack(
-            [spatial_coords, np.full(len(voxel_indices), time_point)]
-        ).astype(np.float32)
-        labels = cropped_labels.reshape(-1)[evaluation_mask.reshape(-1)].astype(
-            np.float32
-        )
-        voxel_volume_cm3 = abs(np.linalg.det(image_affine[:3, :3])) / 1000.0
-
-        return (
-            coords,
-            labels,
-            self.get_embedding_id(trj),
-            days_from_extrapolation,
-            voxel_volume_cm3,
-        )
-
     def get_embedding_id(self, trj):
         return np.int64(self.patient_to_idx[trj.patient_id])
+
+    def __getitem__(self, idx):
+        days_from_extrapolation, date, trj = self.trajectories[idx]
+        image = nib.load(str(Path(trj.path).parent / date / "trajectory.nii.gz"))
+        affine = image.affine
+        volume = np.asarray(image.dataobj)
+        target = volume == trj.label_id
+        roi = np.argwhere(target)
+        if len(roi) == 0:  # lesion absent on that scan: crop around its union over time
+            union = np.zeros(volume.shape, bool)
+            for d in trj.dates:
+                union |= np.asarray(nib.load(str(Path(trj.path).parent / str(d) / "trajectory.nii.gz")).dataobj) == trj.label_id
+            roi = np.argwhere(union)
+        if len(roi) == 0:
+            raise ValueError(f"Lesion {trj.patient_id}_{trj.label_id} is absent from all scans.")
+
+        spacing = np.linalg.norm(affine[:3, :3], axis=0)
+        pad = np.ceil(self.crop_margin_mm / spacing).astype(np.int64)
+        start = np.maximum(roi.min(0) - pad, 0)
+        stop = np.minimum(roi.max(0) + pad + 1, volume.shape)
+        crop = tuple(slice(int(a), int(b)) for a, b in zip(start, stop))
+        crop_target = target[crop]
+        evaluate = (volume[crop] == 0) | crop_target
+
+        voxels = np.argwhere(evaluate) + start
+        physical = voxels @ affine[:3, :3].T + affine[:3, 3]
+        center = affine[:3, :3] @ ((np.asarray(volume.shape) - 1) / 2.0) + affine[:3, 3]
+        t = (datetime.strptime(date, "%Y-%m-%d") - patient_first_date(trj.patient_id, self.root)).days
+        coords = np.column_stack([(physical - center) / 100.0, np.full(len(voxels), t)]).astype(np.float32)
+        labels = crop_target[evaluate].astype(np.float32)
+        voxel_volume_cm3 = abs(np.linalg.det(affine[:3, :3])) / 1000.0
+        return coords, labels, self.get_embedding_id(trj), days_from_extrapolation, voxel_volume_cm3
 
 
 class PatientLesionCropInterpolationDataset(PatientLesionCropValidationDataset):

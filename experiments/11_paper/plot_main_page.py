@@ -36,6 +36,15 @@ from utils.lesion_trajectory import Lesion_Trajectory
 from utils.mri_dataloader import MRI_Dataloader
 from utils.model_inr import LesionINR
 from utils.model_lstm import LesionLSTM, LesionLatentLSTM
+from utils.model_point_lstm import PointLSTM
+from utils.dataloader_point_lstm import (
+    ScanCache,
+    batch_to_device,
+    collate_history,
+    history_arrays,
+    load_validation_samples,
+    training_dates,
+)
 from utils.model_neural_ode import NeuralODE_INR
 from utils.model_neural_ode_translation import NeuralODETranslationINR
 from utils.patient import Patient
@@ -60,9 +69,12 @@ EVALUATION_LABEL_COLOR = "#CB9412"
 TIMELINE_COLOR = PREDICTION_COLOR
 INR_COLOR = "#8e44ad"
 LSTM_COLOR = "#089284"
+PLSTM_COLOR = "#e8710a"
 DEFAULT_INR_RUN_ID = "adea3d5301684f30aed0345694012672"  # INR + region prior, collapse fixes
-DEFAULT_LSTM_RUN_ID = "8d67b8dd7050458fa6ea391e46296639"
-PLOT_CACHE_VERSION = 4  # 4: region prior in NODE plots, per-lesion extrapolation phase
+DEFAULT_PLSTM_RUN_ID = "0836f1856b284eb59ef2e1a125cb8fcb"  # Point-LSTM + SDF prior
+DEFAULT_LSTM_RUN_ID = None  # old grid LSTM (not on the local MLflow); optional
+COMPARISON_COLORS = {"INR": INR_COLOR, "Point-LSTM": PLSTM_COLOR, "LSTM": LSTM_COLOR}
+PLOT_CACHE_VERSION = 5  # 5: Point-LSTM comparison; 4: region prior, per-lesion extrapolation phase
 
 
 class _OrthogonalConnection:
@@ -89,7 +101,11 @@ def _arguments():
     parser.add_argument("--model-artifact", default=MODEL_ARTIFACT)
     parser.add_argument("--inr-run-id", default=DEFAULT_INR_RUN_ID)
     parser.add_argument("--inr-model-artifact", default="lesion_inr_model")
-    parser.add_argument("--lstm-run-id", default=DEFAULT_LSTM_RUN_ID)
+    parser.add_argument("--plstm-run-id", default=DEFAULT_PLSTM_RUN_ID,
+                        help="Point-LSTM comparison run ('none' to skip)")
+    parser.add_argument("--plstm-model-artifact", default="point_lstm_model")
+    parser.add_argument("--lstm-run-id", default=DEFAULT_LSTM_RUN_ID,
+                        help="optional old grid-LSTM comparison run")
     parser.add_argument("--lstm-model-artifact", default="lesion_lstm_autoencoder")
     parser.add_argument(
         "--sample",
@@ -100,7 +116,7 @@ def _arguments():
         "--no-comparisons",
         action="store_true",
         dest="no_comparisons",
-        help="Plot only the Neural ODE (NODE), skipping INR and LSTM comparisons.",
+        help="Plot only the Neural ODE (NODE), skipping the INR / Point-LSTM / LSTM comparisons.",
     )
     parser.add_argument(
         "--y-quantity",
@@ -442,6 +458,55 @@ def _inr_prediction_volumes_mm3(model, patient_idx, model_xyz, time_points,
     return np.asarray(volumes, dtype=float)
 
 
+def _point_lstm_ring_mm(tracking_uri, run_id):
+    """ring_mm of the run's dataset_params (history point sampling), default 3 mm."""
+    import ast
+    from mlflow.tracking import MlflowClient
+    try:
+        params = MlflowClient(tracking_uri).get_run(run_id).data.params
+        return float(ast.literal_eval(params.get("dataset_params", "{}")).get("ring_mm", 3.0))
+    except Exception:
+        return 3.0
+
+
+def _point_lstm_prediction_volumes_mm3(model, trajectory, patient_idx, model_xyz, time_points,
+                                       sample_weight_mm3, batch_size, ring_mm=3.0):
+    """Point-LSTM volume over time. At day t the history is the TRAINING scans
+    before t (the model's max_history_len last ones; the first scan before the
+    second one); held-out validation scans are never used, as in the arena."""
+    device = patient_idx.device
+    scan_cache = ScanCache(sdf_clip_mm=model.sdf_clip_mm)
+    dates = [str(d) for d in trajectory.allowed_dates]
+    known = [str(d) for d in training_dates(trajectory, load_validation_samples())]
+    entries = {d: scan_cache.get(trajectory, d) for d in known}
+    import zlib
+    rng_seed = zlib.crc32(f"{trajectory.patient_id}_{trajectory.label_id}".encode())
+    contexts = {}
+    volumes = []
+    with torch.inference_mode():
+        for day in time_points:
+            history = [d for d in known if entries[d].time < float(day) - 0.5] or known[:1]
+            history = tuple(history[-model.max_history_len:])
+            if history not in contexts:
+                rng = np.random.default_rng(rng_seed)
+                batch = batch_to_device(collate_history([history_arrays(
+                    [entries[d] for d in history], model.history_points, rng, ring_mm
+                )]), device)
+                contexts[history] = model.encode_history(batch)
+            time_tensor = torch.tensor([float(day)], dtype=torch.float32, device=device)
+            z = model.latent(contexts[history], time_tensor, patient_idx)
+            volume = 0.0
+            for start in range(0, len(model_xyz), batch_size):
+                xyz = model_xyz[start:start + batch_size]
+                sdf = None
+                if model.use_sdf_prior:
+                    sdf = torch.from_numpy(entries[history[-1]].sdf_at_model(xyz)).view(1, -1, 1).to(device)
+                coords = torch.as_tensor(xyz, dtype=torch.float32, device=device).unsqueeze(0)
+                volume += float(torch.sigmoid(model.decode(coords, z, sdf)).sum().item())
+            volumes.append(volume * sample_weight_mm3)
+    return np.asarray(volumes, dtype=float)
+
+
 def _lstm_grid_size(model):
     if isinstance(model, LesionLSTM):
         return tuple(model.grid_size)
@@ -600,6 +665,11 @@ def _plot_cache_signature(args, trajectory):
                     "artifact": args.inr_model_artifact,
                 },
                 {
+                    "name": "Point-LSTM",
+                    "run_id": args.plstm_run_id,
+                    "artifact": args.plstm_model_artifact,
+                },
+                {
                     "name": "LSTM",
                     "run_id": args.lstm_run_id,
                     "artifact": args.lstm_model_artifact,
@@ -644,7 +714,7 @@ def _read_plot_cache(output_path, signature):
         if len(plot_data["panel_indices"]) != min(6, len(metadata["dates"])):
             return None
         comparison_predictions = {}
-        comparison_colors = {"INR": INR_COLOR, "LSTM": LSTM_COLOR}
+        comparison_colors = COMPARISON_COLORS
         for index, comparison in enumerate(metadata["comparisons"]):
             name = comparison["name"]
             comparison_predictions[name] = (
@@ -1320,6 +1390,17 @@ def _render_trajectory(model, dataloader, trajectory, args, device,
                 sample_weight_mm3,
                 args.batch_size,
             )
+        elif isinstance(comparison_model, PointLSTM):
+            comparison_volumes_mm3 = _point_lstm_prediction_volumes_mm3(
+                comparison_model,
+                trajectory,
+                patient_idx,
+                volume_xyz,
+                prediction_days,
+                sample_weight_mm3,
+                args.batch_size,
+                ring_mm=getattr(comparison_model, "ring_mm", 3.0),
+            )
         else:
             comparison_volumes_mm3 = _lstm_prediction_volumes_mm3(
                 comparison_model,
@@ -1368,14 +1449,23 @@ def _load_comparison_models(args, device):
         )
     models.append(("INR", inr_model.to(device).eval(), INR_COLOR))
 
-    lstm_uri = f"runs:/{args.lstm_run_id}/{args.lstm_model_artifact}"
-    lstm_model = load_model(lstm_uri, map_location=device)
-    if not isinstance(lstm_model, (LesionLSTM, LesionLatentLSTM)):
-        raise TypeError(
-            f"Expected LesionLSTM or LesionLatentLSTM from {lstm_uri}, "
-            f"got {type(lstm_model).__name__}."
-        )
-    models.append(("LSTM", lstm_model.to(device).eval(), LSTM_COLOR))
+    if args.plstm_run_id and str(args.plstm_run_id).lower() != "none":
+        plstm_uri = f"runs:/{args.plstm_run_id}/{args.plstm_model_artifact}"
+        plstm_model = load_model(plstm_uri, map_location=device)
+        if not isinstance(plstm_model, PointLSTM):
+            raise TypeError(f"Expected PointLSTM from {plstm_uri}, got {type(plstm_model).__name__}.")
+        plstm_model.ring_mm = _point_lstm_ring_mm(args.tracking_uri, args.plstm_run_id)
+        models.append(("Point-LSTM", plstm_model.to(device).eval(), PLSTM_COLOR))
+
+    if args.lstm_run_id and str(args.lstm_run_id).lower() != "none":
+        lstm_uri = f"runs:/{args.lstm_run_id}/{args.lstm_model_artifact}"
+        lstm_model = load_model(lstm_uri, map_location=device)
+        if not isinstance(lstm_model, (LesionLSTM, LesionLatentLSTM)):
+            raise TypeError(
+                f"Expected LesionLSTM or LesionLatentLSTM from {lstm_uri}, "
+                f"got {type(lstm_model).__name__}."
+            )
+        models.append(("LSTM", lstm_model.to(device).eval(), LSTM_COLOR))
     return models
 
 

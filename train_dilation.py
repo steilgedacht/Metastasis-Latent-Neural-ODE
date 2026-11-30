@@ -10,6 +10,7 @@ import matplotlib.pyplot as plt
 from utils.mri_dataloader import MRI_Dataloader
 from utils.dataloader import LesionDataset, Validation_Extrapolation_LesionDataset, Validation_Interpolation_LesionDataset, Plotting_LesionDataset
 from utils.train_plotting import *
+from utils.grid_validation import evaluator_from_config, grid_validation_metrics, lesion_validation_cases
 import argparse
 import requests
 import json
@@ -114,6 +115,30 @@ def validate_polation(data_loader, text, global_step, criterion):
         plot_extrapolation_time(loss_T_pairs, global_step)
 
 
+def validate_polation_grid(dataset, text, global_step, log=True):
+    """Coarse-to-fine uniform-grid Dice, as validation_arena.py / train_inr.py / train_ode.py."""
+    evaluator = evaluator_from_config(config)
+    lesion_ids, results, loss_T_pairs = [], [], []
+    for trj, date, embedding_id, T in tqdm(lesion_validation_cases(dataset), desc=text, total=len(dataset)):
+        with torch.no_grad():
+            result = evaluator.evaluate(model, trj, date, embedding_id)
+        lesion_ids.append(f"{trj.patient_id}_{trj.label_id}")
+        results.append(result)
+        loss_T_pairs.append((1.0 - result.dice_score, torch.tensor(T)))
+    prefix = text.lower().replace(" ", "_")
+    metrics, mean_dice = grid_validation_metrics(
+        prefix, lesion_ids, results, evaluator, extrapolation=(text == "Valid Extrapolation"),
+    )
+    print(f"{text}: Dice {mean_dice:.4f} | average wrongly predicted volume "
+          f"{metrics[prefix + '_average_wrongly_predicted_volume_cm3']:.3f} cm³ "
+          f"| median {metrics[prefix + '_median_wrongly_predicted_volume_cm3']:.3f} cm³ (n={len(results)})")
+    if log:
+        mlflow.log_metrics(metrics, step=global_step)
+        if text == "Valid Extrapolation":
+            plot_extrapolation_time(loss_T_pairs, global_step)
+    return metrics
+
+
 def train_inr(
         model, 
         train_loader, 
@@ -127,10 +152,26 @@ def train_inr(
     model.to(config.device)    
     model.eval()
 
-    validate_polation(valid_extrapolation_loader, "Valid Extrapolation", 0, criterion)
-    validate_polation(valid_interpolation_loader, "Valid Interpolation", 0, criterion)
-    for trj in plotting_LesionDataset:
-        plot_lesion_time_evolution(model, 0, trj, config, final_side_length=True)
+    if getattr(config, "validation_mode", "grid") == "grid":
+        validate_polation_grid(valid_extrapolation_loader.dataset, "Valid Extrapolation", 0)
+        validate_polation_grid(valid_interpolation_loader.dataset, "Valid Interpolation", 0)
+    else:  # legacy: Dice on sampled points
+        validate_polation(valid_extrapolation_loader, "Valid Extrapolation", 0, criterion)
+        validate_polation(valid_interpolation_loader, "Valid Interpolation", 0, criterion)
+    run_name = config.mlflow_run_name.replace(" ", "_")
+    with torch.no_grad():
+        for trj in plotting_LesionDataset:
+            # GIF of the prediction over time vs. the labels (logged by the function)
+            plot_lesion_time_evolution(model, 0, trj, config, final_side_length=True)
+            # contact sheet: prediction heatmap + label contour at evenly spaced times
+            output_path = f"/tmp/{run_name}_contact_sheet_{trj.patient_id}_lesion_{trj.label_id}.png"
+            figure = plot_contanct_sheet(
+                model, 0, trj, config, final_side_length=True,
+                jupyter_mode=False, output_path=output_path,
+            )
+            if figure is not None:
+                plt.close(figure)
+            mlflow.log_artifact(output_path, artifact_path="contact_sheets")
 
     return []
 
@@ -145,10 +186,31 @@ def add_base_configurations(config):
 if __name__ == "__main__":
     argument_parser = argparse.ArgumentParser(description="Train a Lesion Trajectory model.")
     argument_parser.add_argument("--config", type=str, default="configs/00_default/config.py", help="Path to the configuration file.")
+    argument_parser.add_argument("--dry-run", action="store_true",
+                                 help="Only build the model and print the grid validation Dice; "
+                                      "no plots, no MLflow run.")
     args = argument_parser.parse_args()
     config = load_config(args.config)
     config = add_base_configurations(config)
     print(f"Using configuration from: {args.config}")
+
+    if args.dry_run:
+        mri_dataloader = MRI_Dataloader()
+        mri_dataloader.cache_lesion_trajectories_from_n_scans(
+            n_scans=config.lesion_trajectories_with_more_than_n_scans,
+            only_growing=config.use_only_growing_lesions,
+        )
+        lesions = mri_dataloader.cache_lesion_trajectories
+        model = config.model(
+            trajectories=lesions * config.training_dataset_samples_duplication_factor,
+            **config.model_params,
+        ).to(config.device).eval()
+        for name, dataset_class in (("Valid Extrapolation", Validation_Extrapolation_LesionDataset),
+                                    ("Valid Interpolation", Validation_Interpolation_LesionDataset)):
+            dataset = dataset_class(lesions, dialation_iterations=config.dialation_iterations,
+                                    device=config.device, background_samples=config.background_samples)
+            validate_polation_grid(dataset, name, 0, log=False)
+        raise SystemExit(0)
 
     check_if_mlflow_is_running(config)
     mlflow.set_tracking_uri(config.mlflow_tracking_uri)

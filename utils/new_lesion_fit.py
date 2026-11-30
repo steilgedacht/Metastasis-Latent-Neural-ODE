@@ -1,11 +1,22 @@
-"""Shared protocol for fitting a trained model to a NEW lesion (embedding only).
+"""Shared protocol for fitting a trained model to NEW lesions (embedding only).
 
-Used by new_patient_fit.py and validation_arena.py so both run the same test:
+Used by new_patient_fit.py and validation_arena.py so both run the same tests:
 
-    * Lesion: NEW_LESION (YG_69FMUN9PHHKE_2). MRI_Dataloader skips it when
-      caching training lesions and its patient has no other trained lesion.
-    * Split: the last ``heldout_scans`` scans are held out; the embedding is
-      fitted on the earlier (support) scans only and scored on the held-out ones.
+    * Lesions: NEW_LESION (YG_69FMUN9PHHKE_2; MRI_Dataloader skips it when
+      caching training lesions and its patient has no other trained lesion)
+      plus the PROTEAS lesions prepared by
+      experiments/13_further_dataset/prepare_proteas.py. Only the growth phase
+      of each lesion is used (Lesion_Trajectory.allowed_dates).
+    * Tasks (EMBEDDING_TASKS, keyed by the split name used in the results):
+        "trajectory"    -> metric eval "embedding_trajectory": fit quality. The
+                           embedding is fitted on ALL scans of the lesion and
+                           scored on those same scans (nothing held out).
+        "extrapolation" -> metric eval "embedding_extrapolation": all scans but
+                           the last are fitted, the last one is predicted.
+      A lesion takes part in a task if it has >= 2 fitted (support) scans.
+    * Split: the embedding is fitted on the support scans only and scored on
+      the evaluation scans (held-out scans, or the support scans themselves
+      for "trajectory").
     * Basis: the convex-combination phase mixes only embedding rows that were
       trained (the NODE table has ~133k rows, 238 of them trained), never the
       lesion's own row, starting from their mean.
@@ -14,7 +25,9 @@ Used by new_patient_fit.py and validation_arena.py so both run the same test:
       if region_prior_in_training=False), evaluated in eval mode.
 """
 
+import csv
 import json
+from pathlib import Path
 
 import torch
 
@@ -24,7 +37,17 @@ from .region_prior import mask_box
 
 NEW_LESION = ("YG_69FMUN9PHHKE", 2)
 HELDOUT_SCANS = 2
-PROTOCOL = "new-lesion-v1: support/held-out split, trained-row basis, support box"
+PROTOCOL = ("new-lesion-v3: trajectory = fit on all scans and score them, extrapolation = "
+            "last scan held out; trained-row basis, support box, YG_69FMUN9PHHKE_2 + PROTEAS")
+# split name in the results -> number of held-out (last) scans; 0 = fit quality
+# (fit on every scan, score the same scans)
+EMBEDDING_TASKS = {"trajectory": 0, "extrapolation": 1}
+PROTEAS_TRAJECTORIES = Path("data/further_datasets/PROTEAS_processed/trajectories.csv")
+PROTEAS_PREDICTIONS = Path("data/further_datasets/PROTEAS_processed/predictions")
+# Embedding row / region-prior box used for lesions outside the Yale id space.
+# Id 0 (patient 0, label 0) is never a real lesion; the fitted embedding
+# replaces the row's output anyway and the box is restored after each lesion.
+EXTERNAL_LESION_INDEX = 0
 
 
 def lesion_dates(trajectory):
@@ -52,6 +75,62 @@ def global_lesion_id(trajectory, patient_to_idx=None):
     """Embedding id used by the datasets: patient_idx * 100 + label_id."""
     patient_to_idx = patient_to_idx or _patient_to_idx()
     return int(patient_to_idx[trajectory.patient_id]) * 100 + int(trajectory.label_id)
+
+
+def lesion_index(trajectory, patient_to_idx=None):
+    """Model index for a new lesion: the Yale id, or EXTERNAL_LESION_INDEX for
+    lesions of other datasets (not in patient_to_idx)."""
+    patient_to_idx = patient_to_idx or _patient_to_idx()
+    if trajectory.patient_id in patient_to_idx:
+        return global_lesion_id(trajectory, patient_to_idx)
+    return EXTERNAL_LESION_INDEX
+
+
+def lesion_name(trajectory):
+    return f"{trajectory.patient_id}_{trajectory.label_id}"
+
+
+def new_lesions(include_proteas=True):
+    """[(lesion_id, trajectory)] of the new-lesion test set (growth phase in allowed_dates)."""
+    from .lesion_trajectory import Lesion_Trajectory
+    from .mri_dataloader import MRI_Dataloader
+
+    lesions = []
+    yale = MRI_Dataloader().find_lesion_trajectory(*NEW_LESION)
+    if yale is None:
+        raise FileNotFoundError(f"Could not load {NEW_LESION[0]}_{NEW_LESION[1]}.")
+    lesions.append((lesion_name(yale), yale))
+    if include_proteas:
+        if not PROTEAS_TRAJECTORIES.is_file():
+            raise FileNotFoundError(
+                f"{PROTEAS_TRAJECTORIES} missing; run experiments/13_further_dataset/prepare_proteas.py"
+            )
+        with PROTEAS_TRAJECTORIES.open(encoding="utf-8") as f:
+            rows = sorted(csv.DictReader(f), key=lambda r: (r["patient_id"], int(r["label_id"])))
+        for row in rows:
+            trajectory = Lesion_Trajectory(load_from_trajectory_path=str(
+                PROTEAS_PREDICTIONS / row["patient_id"] / f"lesion_trajectories_{row['label_id']}.npz"
+            ))
+            lesions.append((lesion_name(trajectory), trajectory))
+    return lesions
+
+
+def task_cases(lesions, tasks=None):
+    """[(split, heldout_scans, lesion_id, trajectory, support_dates, evaluation_dates)]
+    for every task and every lesion with >= 2 support scans. With 0 held-out
+    scans (fit quality) the evaluation dates are the support dates."""
+    cases = []
+    for split, heldout in (tasks or EMBEDDING_TASKS).items():
+        for lesion_id, trajectory in lesions:
+            dates = lesion_dates(trajectory)
+            if len(dates) < heldout + 2:
+                continue
+            if heldout == 0:
+                support, evaluation = list(dates), list(dates)
+            else:
+                support, evaluation = split_support_heldout(dates, heldout)
+            cases.append((split, heldout, lesion_id, trajectory, support, evaluation))
+    return cases
 
 
 _TRAINING_IDS = {}
