@@ -28,16 +28,21 @@ lesions and each model's fitted-embedding trajectory.
 
 import argparse
 import ast
+import atexit
+import copy
+import queue
 import csv
 import hashlib
 import json
 import os
 import random
+import shutil
 import sys
 import tempfile
 import time
 import zlib
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -56,9 +61,9 @@ from utils.dataloader_lstm import LesionSequenceDataset
 from utils.loss_bce_dice import Loss_BCE_Dice
 from utils.model_inr import LesionINR
 from utils.model_lstm import LesionLSTM, LesionLatentLSTM
-from utils.model_dialation_patient_specific import calculate_lesion_growth_rate
-from utils import model_neural_ode_validation
-from utils import model_neural_ode_translation_validation
+from utils.model_last_scan import calculate_lesion_growth_rate_mm, dilate_mm
+from utils import model_neural_ode
+from utils import model_neural_ode_translation
 from utils.model_point_lstm import PointLSTM
 from utils.dataloader_point_lstm import (
     ScanCache,
@@ -69,14 +74,14 @@ from utils.dataloader_point_lstm import (
 from utils.mri_dataloader import MRI_Dataloader
 from utils.paths import DatasetPaths
 from utils.new_lesion_fit import (
-    HELDOUT_SCANS,
+    EMBEDDING_TASKS,
     NEW_LESION,
     PROTOCOL as NEW_LESION_PROTOCOL,
     basis_rows,
-    global_lesion_id,
-    lesion_dates,
-    split_support_heldout,
+    lesion_index,
+    new_lesions,
     support_box,
+    task_cases,
     training_lesion_ids,
     uniform_coefficients,
 )
@@ -85,22 +90,37 @@ from utils.new_lesion_fit import (
 MODEL_CLASSES = {
     "inr": (LesionINR,),
     "node": (
-        model_neural_ode_validation.NeuralODE_INR,
-        model_neural_ode_translation_validation.NeuralODETranslationINR,
+        model_neural_ode.NeuralODE_INR,
+        model_neural_ode_translation.NeuralODETranslationINR,
     ),
     "lstm": (LesionLSTM, LesionLatentLSTM),
     "plstm": (PointLSTM,),
 }
 EMBEDDING_SUPPORTED_FAMILIES = {"inr", "node", "lstm", "plstm"}
 # "last_scan" = dilation with rate 0, i.e. the last observed mask unchanged.
-BASELINE_NAMES = ("last_scan", "dilation_global", "dilation_lesion_specific")
-# New-lesion embedding test, same protocol as new_patient_fit.py
-# (utils/new_lesion_fit.py): fit on the support scans, score the held-out ones.
+# "*_first" = the same dilation, but grown from the first observed scan instead of the last.
+BASELINE_NAMES = (
+    "last_scan",
+    "dilation_global",
+    "dilation_lesion_specific",
+    "dilation_global_first",
+    "dilation_lesion_specific_first",
+)
+# New-lesion embedding tests, same protocol as new_patient_fit.py
+# (utils/new_lesion_fit.py): YG_69FMUN9PHHKE_2 + PROTEAS lesions.
+#   "trajectory"    -> embedding_trajectory_*: fit quality, the embedding is
+#                      fitted on all scans and scored on the same scans
+#                      (INR / NODE / LSTM only; nothing to fit for the
+#                      Point-LSTM and the baselines)
+#   "extrapolation" -> embedding_extrapolation_*: fitted on all scans but the
+#                      last, the last one is predicted (all models + baselines)
 EMBEDDING_TRAJECTORY = NEW_LESION
 VALIDATION_CACHE_DIR = (
     Path(__file__).resolve().parent / "cache" / "validation_arena"
 )
 CACHE_VERSION = 2
+# Baselines: continuous mm dilation (cache entries of the old voxel steps are not reused)
+DILATION_CACHE_KEY = "dilation-mm-v1"
 
 
 def _print_progress(iterable, description, unit, interval_seconds=30.0):
@@ -193,8 +213,8 @@ def _find_model_artifacts(client: MlflowClient, run_id: str) -> list[str]:
 
 def _load_validation_model(model_uri: str, device: torch.device) -> torch.nn.Module:
     validation_modules = {
-        "utils.model_neural_ode": model_neural_ode_validation,
-        "utils.model_neural_ode_translation": model_neural_ode_translation_validation,
+        "utils.model_neural_ode": model_neural_ode,
+        "utils.model_neural_ode_translation": model_neural_ode_translation,
     }
     original_modules = {
         name: sys.modules.get(name) for name in validation_modules
@@ -363,7 +383,7 @@ def _dilation_growth_rates(
     for lesion_id, trajectory in trajectories.items():
         training_dates = _training_dates_for_rate(trajectory, validation_samples)
         lesion_rates[lesion_id] = float(
-            calculate_lesion_growth_rate(trajectory, training_dates)
+            calculate_lesion_growth_rate_mm(trajectory, training_dates)
         )
     if not lesion_rates:
         raise ValueError("Cannot calculate dilation growth rates without trajectories.")
@@ -403,12 +423,18 @@ def _training_dates_for_rate(
     return training_dates
 
 
+def _baseline_anchor(model_name: str) -> str:
+    """Which observed scan a baseline grows from: "first" or "last"."""
+    return "first" if model_name.endswith("_first") else "last"
+
+
 def _baseline_growth_rate(
     model_name: str, global_rate: float, lesion_rate: float
 ) -> float:
-    if model_name == "last_scan":
+    base_name = model_name.removesuffix("_first")
+    if base_name == "last_scan":
         return 0.0
-    if model_name == "dilation_global":
+    if base_name == "dilation_global":
         return global_rate
     return lesion_rate
 
@@ -609,6 +635,7 @@ def _cached_case_sums(
 def _embedding_cache_path(
     loaded: LoadedModel,
     args: argparse.Namespace,
+    lesion_id: str,
     trajectory_dates: list[str],
     device: torch.device,
 ) -> Path:
@@ -623,7 +650,7 @@ def _embedding_cache_path(
             "batch_size": args.embedding_batch_size,
             "samples_per_epoch": args.embedding_samples_per_epoch,
             "seed": args.embedding_seed,
-            "trajectory": EMBEDDING_TRAJECTORY,
+            "trajectory": lesion_id,
             "trajectory_dates": trajectory_dates,
             "protocol": NEW_LESION_PROTOCOL,
             "device": str(device),
@@ -671,6 +698,20 @@ def _embedding_fingerprint(embedding: torch.Tensor) -> str:
         embedding.detach().to(device="cpu", dtype=torch.float32).contiguous().numpy()
     )
     return hashlib.sha256(embedding_array.tobytes()).hexdigest()
+
+
+def _embedding_case(info: dict[str, Any], target_date: str) -> EvaluationCase:
+    """Held-out scan of a new-lesion task; history = the support scans."""
+    return EvaluationCase(
+        info["lesion_id"],
+        info["trajectory"],
+        info["split"],
+        target_date,
+        None,
+        tuple(info["support"]),
+        # the extrapolation average weights lesions by their held-out count
+        len(info["heldout_dates"]) if info["split"] == "extrapolation" else None,
+    )
 
 
 def _summary_metrics(rows: list[dict[str, Any]], model_name: str) -> dict[str, float]:
@@ -803,6 +844,7 @@ def _infer_dilation_baseline(
     growth_rate: float,
     resolution: int,
     chunk_size: int,
+    anchor: str = "last",
 ) -> tuple[np.ndarray, np.ndarray]:
     trajectory = case.trajectory
     dates = list(
@@ -811,19 +853,18 @@ def _infer_dilation_baseline(
         else trajectory.dates
     )
     history_dates = case.history_dates or tuple(str(date) for date in dates)
+    base_date = history_dates[0] if anchor == "first" else history_dates[-1]
     (base_labels, base_time), affine = trajectory.load_labels_for_inr(
-        selected_date=str(history_dates[-1]),
+        selected_date=str(base_date),
         absolute_day_number=True,
         affine=True,
     )
     base_mask = np.asarray(base_labels) > 0.5
     elapsed_days = max(0.0, target_volume.time_point - float(base_time))
-    iterations = int(np.round(elapsed_days * growth_rate))
-    predicted_mask = (
-        binary_dilation(base_mask, iterations=iterations)
-        if iterations > 0
-        else base_mask
-    )
+    # Continuous growth in mm (equivalent-sphere radius rate, physical distance):
+    # the old round(days * voxel_rate) binary_dilation rounded most targets to
+    # 0 steps and grew 5 mm along z per step on 0.45 x 0.45 x 5 mm scans.
+    predicted_mask = dilate_mm(base_mask, affine, elapsed_days * growth_rate)
 
     volume_center_voxel = (np.asarray(base_mask.shape, dtype=np.float64) - 1) / 2
     volume_center_phys = affine[:3, :3] @ volume_center_voxel + affine[:3, 3]
@@ -1630,13 +1671,34 @@ def _parse_args() -> argparse.Namespace:
         help="Sampled support batches per continuous-model epoch (default: 20).",
     )
     parser.add_argument(
-        "--embedding-heldout-scans",
-        type=int,
-        default=HELDOUT_SCANS,
+        "--embedding-tasks",
+        nargs="+",
+        choices=tuple(EMBEDDING_TASKS),
+        default=list(EMBEDDING_TASKS),
         help=(
-            "Last scans of the new lesion held out for scoring; the embedding is "
-            f"fitted on the earlier scans (default: {HELDOUT_SCANS})."
+            "New-lesion tasks: 'trajectory' fits all scans and scores the fit on "
+            "them (embedding_trajectory, fit quality), 'extrapolation' fits all "
+            "scans but the last and predicts it (embedding_extrapolation). Default: both."
         ),
+    )
+    parser.add_argument(
+        "--embedding-workers",
+        type=int,
+        default=2,
+        help=(
+            "Parallel threads for the INR / NODE embedding fits, each on its own "
+            "model copy (default: 2; 1 = sequential and reproducible)."
+        ),
+    )
+    parser.add_argument(
+        "--embedding-yale-only",
+        action="store_true",
+        help="Use only YG_69FMUN9PHHKE_2 for the embedding tests (no PROTEAS lesions).",
+    )
+    parser.add_argument(
+        "--max-embedding-cases",
+        type=int,
+        help="Optional limit on the number of (task, lesion) embedding cases, for smoke tests.",
     )
     parser.add_argument(
         "--embedding-seed",
@@ -1647,10 +1709,19 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--output",
         type=Path,
-        default=Path(__file__).resolve().with_name("validation_arena_results.csv"),
+        default=None,
         help=(
-            "Per-target results CSV path (default: validation_arena_results.csv "
-            "beside this script)"
+            "Optional local copy of the per-target results CSV. Everything is "
+            "always logged to the MLflow run; by default nothing is written locally."
+        ),
+    )
+    parser.add_argument(
+        "--baselines-only",
+        action="store_true",
+        help=(
+            "Evaluate only the dilation / last-scan baselines. The given run IDs are "
+            "still required: their params set the lesion filters that define the "
+            "dilation growth rates, but their models are not loaded or evaluated."
         ),
     )
     args = parser.parse_args()
@@ -1681,13 +1752,18 @@ def _parse_args() -> argparse.Namespace:
 def main() -> None:
     args = _parse_args()
     device = torch.device(args.device)
+    # Everything the arena produces goes to MLflow: files are written to this
+    # temporary folder, logged as run artifacts at the end, then deleted.
+    artifact_dir = Path(tempfile.mkdtemp(prefix="validation_arena_"))
+    atexit.register(shutil.rmtree, artifact_dir, True)
+    contact_dir = artifact_dir / "contact_sheets"
     mlflow.set_tracking_uri(args.tracking_uri)
     client = MlflowClient(tracking_uri=args.tracking_uri)
 
     models = []
     for family in MODEL_CLASSES:
         run_id = getattr(args, f"{family}_run_id")
-        if run_id:
+        if run_id and not args.baselines_only:
             models.append(
                 _load_model(
                     client,
@@ -1698,10 +1774,18 @@ def main() -> None:
                 )
             )
 
+    if args.baselines_only:
+        run_params = [
+            client.get_run(getattr(args, f"{family}_run_id")).data.params
+            for family in MODEL_CLASSES
+            if getattr(args, f"{family}_run_id")
+        ]
+    else:
+        run_params = [loaded.params for loaded in models]
     selected_by_model = []
-    for loaded in models:
+    for params in run_params:
         dataloader = MRI_Dataloader()
-        selected_by_model.append(_selected_trajectories(dataloader, loaded.params))
+        selected_by_model.append(_selected_trajectories(dataloader, params))
     common_ids = set(selected_by_model[0])
     for selected in selected_by_model[1:]:
         common_ids.intersection_update(selected)
@@ -1709,6 +1793,10 @@ def main() -> None:
     validation = _validation_samples()
     with open(DatasetPaths().patient_to_idx(), encoding="utf-8") as file:
         patient_to_idx = json.load(file)
+    # Every lesion all runs trained on (training scans only) -> global dilation rate
+    training_trajectories = {
+        lesion_id: selected_by_model[0][lesion_id] for lesion_id in sorted(common_ids)
+    }
     common_ids.intersection_update(validation)
     if not common_ids:
         raise ValueError(
@@ -1725,9 +1813,12 @@ def main() -> None:
         cases = cases[: args.max_cases]
     if not cases:
         raise ValueError(f"No {args.split} validation cases were selected.")
-    global_growth_rate, lesion_growth_rates = _dilation_growth_rates(
-        trajectories, validation
+    # Global rate = mean over all training lesions (as Continuous_Dilation_Model in
+    # train_dilation.py), not only over the validation lesions.
+    global_growth_rate, all_lesion_rates = _dilation_growth_rates(
+        training_trajectories, validation
     )
+    lesion_growth_rates = {lesion_id: all_lesion_rates[lesion_id] for lesion_id in trajectories}
 
     print(
         f"Evaluating {len(models)} model(s) and {len(BASELINE_NAMES)} baselines, "
@@ -1737,7 +1828,7 @@ def main() -> None:
     )
     print(
         "Calculated global dilation growth rate: "
-        f"{global_growth_rate:.6f} voxels/day."
+        f"{global_growth_rate:.6f} mm/day (equivalent-sphere radius)."
     )
 
     lstm_datasets = {
@@ -1755,42 +1846,40 @@ def main() -> None:
     }
 
     rows = []
+    embedding_lstm_datasets: dict[tuple[str, str], Any] = {}
     embedding_families = {
         loaded.family
         for loaded in models
         if loaded.family in EMBEDDING_SUPPORTED_FAMILIES
     }
-    embedding_trajectory = None
-    embedding_model_idx: int | None = None
-    embedding_trajectory_dates: list[str] = []
-    embedding_support_dates: list[str] = []
-    embedding_heldout_dates: list[str] = []
-    embedding_dilation_growth_rate: float | None = None
-    embedding_lstm_datasets = {}
+    # New-lesion embedding tasks: every (task, lesion) pair of utils/new_lesion_fit.py
+    embedding_cases: list[dict[str, Any]] = []
     if not args.skip_embedding_test and embedding_families:
-        embedding_dataloader = MRI_Dataloader()
-        embedding_trajectory = embedding_dataloader.find_lesion_trajectory(
-            *EMBEDDING_TRAJECTORY
-        )
-        if embedding_trajectory is None:
-            raise FileNotFoundError(
-                "Could not load embedding trajectory "
-                f"{EMBEDDING_TRAJECTORY[0]}_{EMBEDDING_TRAJECTORY[1]}."
+        task_selection = {split: EMBEDDING_TASKS[split] for split in args.embedding_tasks}
+        lesions = new_lesions(include_proteas=not args.embedding_yale_only)
+        for split, heldout, lesion_id, trajectory, support, held in task_cases(lesions, task_selection):
+            embedding_cases.append({
+                "split": split,
+                "heldout_scans": heldout,
+                "lesion_id": lesion_id,
+                "trajectory": trajectory,
+                "support": list(support),
+                "heldout_dates": list(held),
+                "index": lesion_index(trajectory, patient_to_idx),
+                "growth_rate": (
+                    float(calculate_lesion_growth_rate_mm(trajectory, support)) if heldout > 0 else None
+                ),
+            })
+        if args.max_embedding_cases is not None:
+            embedding_cases = embedding_cases[: args.max_embedding_cases]
+        print(
+            f"New-lesion embedding tests: {len(embedding_cases)} case(s) "
+            + ", ".join(
+                f"{split}={sum(c['split'] == split for c in embedding_cases)}"
+                for split in task_selection
             )
-        embedding_trajectory_dates = lesion_dates(embedding_trajectory)
-        # Fit on the support scans, score only the held-out scans.
-        embedding_support_dates, embedding_heldout_dates = split_support_heldout(
-            embedding_trajectory_dates, args.embedding_heldout_scans
+            + f" over {len({c['lesion_id'] for c in embedding_cases})} lesion(s)."
         )
-        embedding_model_idx = global_lesion_id(embedding_trajectory, patient_to_idx)
-        embedding_dilation_growth_rate = float(
-            calculate_lesion_growth_rate(embedding_trajectory, embedding_support_dates)
-        )
-        embedding_lstm_datasets = {
-            loaded.run_id: _lstm_dataset([embedding_trajectory], loaded)
-            for loaded in models
-            if loaded.family == "lstm"
-        }
     mlflow.set_experiment("Uniform Grid Validation")
     mlflow.start_run(run_name="Uniform Grid Validation")
     validation_params: dict[str, str] = {
@@ -1802,18 +1891,16 @@ def main() -> None:
         "embedding_test_enabled": str(
             not args.skip_embedding_test and bool(embedding_families)
         ),
-        "dilation_global_growth_rate_voxels_per_day": str(global_growth_rate),
+        "dilation_global_growth_rate_mm_per_day": str(global_growth_rate),
+        "dilation_method": "continuous mm (distance transform), radius rate in mm/day",
         "dilation_lesion_growth_rate_count": str(len(lesion_growth_rates)),
+        "dilation_global_rate_lesion_count": str(len(all_lesion_rates)),
         "dilation_growth_rate_excludes_validation_timepoints": "true",
         "inr_run_id": args.inr_run_id or "",
         "node_run_id": args.node_run_id or "",
         "lstm_run_id": args.lstm_run_id or "",
         "plstm_run_id": args.plstm_run_id or "",
     }
-    if embedding_dilation_growth_rate is not None:
-        validation_params[
-            "dilation_embedding_lesion_growth_rate_voxels_per_day"
-        ] = str(embedding_dilation_growth_rate)
     for loaded in models:
         validation_params[f"{loaded.family}_embedding_test_enabled"] = str(
             not args.skip_embedding_test
@@ -1821,7 +1908,7 @@ def main() -> None:
         )
     for baseline_name in BASELINE_NAMES:
         validation_params[f"{baseline_name}_embedding_test_enabled"] = str(
-            not args.skip_embedding_test and embedding_trajectory is not None
+            bool(embedding_cases)
         )
     if not args.skip_embedding_test and embedding_families:
         validation_params.update(
@@ -1839,12 +1926,15 @@ def main() -> None:
                     args.embedding_samples_per_epoch
                 ),
                 "embedding_seed": str(args.embedding_seed),
-                "embedding_trajectory": (
-                    f"{EMBEDDING_TRAJECTORY[0]}_{EMBEDDING_TRAJECTORY[1]}"
+                "embedding_tasks": ",".join(
+                    f"{split}(fit quality, all scans)" if EMBEDDING_TASKS[split] == 0
+                    else f"{split}(last {EMBEDDING_TASKS[split]} held out)"
+                    for split in args.embedding_tasks
                 ),
+                "embedding_workers": str(args.embedding_workers),
+                "embedding_cases": str(len(embedding_cases)),
+                "embedding_lesions": str(len({c["lesion_id"] for c in embedding_cases})),
                 "embedding_protocol": NEW_LESION_PROTOCOL,
-                "embedding_support_dates": ",".join(embedding_support_dates),
-                "embedding_heldout_dates": ",".join(embedding_heldout_dates),
             }
         )
     for loaded in models:
@@ -1875,7 +1965,7 @@ def main() -> None:
                 "days_from_endpoint": case.days_from_endpoint,
                 "extrapolation_timepoints": case.extrapolation_timepoints,
                 "resolution_per_axis": args.resolution,
-                "growth_rate_voxels_per_day": growth_rate,
+                "growth_rate_mm_per_day": growth_rate,
                 "dice_score": dice_score,
                 "wrongly_predicted_volume_cm3": abs(
                     predicted_volume_cm3 - target_volume_cm3
@@ -1904,6 +1994,186 @@ def main() -> None:
         return _cached_case_sums(
             cache_path, case, args.resolution**3, infer
         )
+
+    def fit_or_load_embedding(target: LoadedModel, info: dict[str, Any], lstm_dataset=None) -> torch.Tensor:
+        """Fitted embedding of one (task, lesion) case on its support scans:
+        loaded from the embedding cache, or fitted on ``target`` and cached."""
+        lesion_id, trajectory, idx = info["lesion_id"], info["trajectory"], info["index"]
+        training_ids = training_lesion_ids(
+            int(_literal_param(target.params, "lesion_trajectories_with_more_than_n_scans", 6)),
+            bool(_literal_param(target.params, "use_only_growing_lesions", True)),
+        )
+        if trajectory.patient_id in patient_to_idx and idx in training_ids:
+            raise ValueError(
+                f"{lesion_id} is a training lesion of {target.run_id}; "
+                "the embedding test needs an unseen lesion."
+            )
+        basis = basis_rows(target.model, _embedding_module(target.model), training_ids, exclude_id=idx)
+        # Region prior (INR/NODE): box from the support scans only, restored afterwards.
+        region_prior = getattr(target.model, "region_prior", None)
+        saved_box = region_prior.get_box(idx) if region_prior is not None else None
+        try:
+            if region_prior is not None:
+                box = support_box(trajectory, info["support"])
+                if box is not None:
+                    region_prior.set_box(idx, box)
+            fit_case = _embedding_case(info, info["heldout_dates"][-1])
+
+            def fit() -> torch.Tensor:
+                _seed_embedding_fit(args.embedding_seed)
+                return _fit_embedding(
+                    target, fit_case, 0, lstm_dataset,
+                    args.embedding_epochs, args.embedding_combination_epochs,
+                    args.embedding_lr, args.embedding_batch_size,
+                    args.embedding_samples_per_epoch, device,
+                    continuous_patient_idx=idx, basis_row_indices=basis,
+                )
+
+            return _load_or_fit_embedding(
+                _embedding_cache_path(target, args, lesion_id, info["support"], device), device, fit
+            )
+        finally:
+            if region_prior is not None:
+                region_prior.set_box(idx, saved_box)
+
+    def prefit_embeddings(loaded: LoadedModel) -> None:
+        """Fit the not-yet-cached embeddings of INR / NODE in parallel threads,
+        each on its own copy of the model (fits change the embedding layer's
+        output and the region-prior box, so they must not share one model).
+        The evaluation afterwards loads them from the embedding cache."""
+        if args.embedding_workers <= 1 or loaded.family not in ("inr", "node"):
+            return
+        pending = [
+            info for info in embedding_cases
+            if not _embedding_cache_path(loaded, args, info["lesion_id"], info["support"], device).is_file()
+        ]
+        if not pending:
+            return
+        workers = min(args.embedding_workers, len(pending))
+        training_lesion_ids(  # fill the id cache before the threads start
+            int(_literal_param(loaded.params, "lesion_trajectories_with_more_than_n_scans", 6)),
+            bool(_literal_param(loaded.params, "use_only_growing_lesions", True)),
+        )
+        copies: queue.Queue = queue.Queue()
+        for _ in range(workers):
+            copies.put(LoadedModel(loaded.family, loaded.run_id, copy.deepcopy(loaded.model), loaded.params))
+
+        def job(info: dict[str, Any]) -> None:
+            target = copies.get()
+            try:
+                fit_or_load_embedding(target, info)
+            finally:
+                copies.put(target)
+
+        print(f"Fitting {len(pending)} {loaded.family} embedding(s) with {workers} parallel workers.")
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(job, info) for info in pending]
+            for future in _print_progress(futures, f"{loaded.family} parallel embedding fits", "fits"):
+                future.result()
+        del copies
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    def run_embedding_case(loaded: LoadedModel, info: dict[str, Any]) -> None:
+        """Score one (task, lesion) case: fit (or load) the embedding on the
+        support scans and evaluate the evaluation scans."""
+        lesion_id, trajectory, idx = info["lesion_id"], info["trajectory"], info["index"]
+        support, targets = info["support"], info["heldout_dates"]
+        tag = f"{info['split']}_{lesion_id}"
+
+        if loaded.family == "plstm":
+            if info["heldout_scans"] == 0:
+                return  # fit quality: the Point-LSTM fits nothing
+            # Nothing to fit: predicts the held-out scans from the support scans.
+            zero_embedding = _point_lstm_zero_embedding(loaded, device)
+            for date in targets:
+                case = _embedding_case(info, date)
+                sums = cached_result(
+                    "plstm_embedding",
+                    loaded.run_id,
+                    case,
+                    lambda target_volume, case=case: _infer_point_lstm(
+                        loaded, case, target_volume, idx,
+                        point_lstm_caches[loaded.run_id],
+                        args.resolution, args.chunk_size, device,
+                        embedding_override=zero_embedding,
+                    ),
+                    inference_key=(
+                        "observed-history-zero-embedding"
+                        if zero_embedding is not None
+                        else "observed-history"
+                    ),
+                )
+                record_result("plstm_embedding", loaded.run_id, case, sums)
+            if args.plot_contact_sheets:
+                _plot_point_lstm_contact_sheet(
+                    loaded, lesion_id, trajectory,
+                    [(tuple(support), date) for date in targets],
+                    idx, point_lstm_caches[loaded.run_id],
+                    contact_dir / f"plstm_embedding_{tag}.png",
+                    device, embedding_override=zero_embedding,
+                )
+            return
+
+        lstm_dataset = None
+        if loaded.family == "lstm":
+            key = (loaded.run_id, lesion_id)
+            if key not in embedding_lstm_datasets:
+                try:
+                    embedding_lstm_datasets[key] = _lstm_dataset([trajectory], loaded)
+                except Exception as error:  # e.g. other datasets without LSTM grids
+                    print(f"Skipping lstm embedding test for {lesion_id}: {error}")
+                    embedding_lstm_datasets[key] = None
+            lstm_dataset = embedding_lstm_datasets[key]
+            if lstm_dataset is None:
+                return
+
+        fitted_embedding = fit_or_load_embedding(loaded, info, lstm_dataset)
+        fitted_embedding_key = _embedding_fingerprint(fitted_embedding)
+        region_prior = getattr(loaded.model, "region_prior", None)
+        saved_region_box = region_prior.get_box(idx) if region_prior is not None else None
+        try:
+            if region_prior is not None:
+                box = support_box(trajectory, support)
+                if box is not None:
+                    region_prior.set_box(idx, box)
+            for date in targets:
+                case = _embedding_case(info, date)
+                if loaded.family == "lstm":
+                    infer = lambda target_volume, case=case: _infer_lstm(
+                        loaded, case, target_volume, 0, lstm_dataset,
+                        args.resolution, args.chunk_size, device,
+                        embedding_override=fitted_embedding,
+                    )
+                else:
+                    infer = lambda target_volume: _infer_continuous_model(
+                        loaded, target_volume, idx, args.resolution,
+                        args.chunk_size, device,
+                        embedding_override=fitted_embedding,
+                    )
+                sums = cached_result(
+                    f"{loaded.family}_embedding", loaded.run_id, case, infer,
+                    inference_key=fitted_embedding_key,
+                )
+                record_result(f"{loaded.family}_embedding", loaded.run_id, case, sums)
+            if args.plot_contact_sheets:
+                output_path = contact_dir / f"{loaded.family}_embedding_{tag}.png"
+                try:
+                    if loaded.family == "lstm":
+                        _plot_lstm_contact_sheet(
+                            loaded.model, trajectory, lstm_dataset, 0,
+                            output_path, device, embedding_override=fitted_embedding,
+                        )
+                    else:
+                        _plot_continuous_contact_sheet(
+                            loaded.model, trajectory, idx, output_path, device,
+                            embedding_override=fitted_embedding,
+                        )
+                except Exception as error:
+                    print(f"Contact sheet for {loaded.family} {tag} failed: {error}")
+        finally:
+            if region_prior is not None:
+                region_prior.set_box(idx, saved_region_box)
 
     for loaded in models:
         for case in _print_progress(
@@ -1959,9 +2229,7 @@ def main() -> None:
         if args.plot_contact_sheets:
             plotted_lesions = set()
             normal_plot_count = 0
-            contact_sheet_dir = args.output.with_name(
-                f"{args.output.stem}_contact_sheets"
-            )
+            contact_sheet_dir = contact_dir
             for case in cases:
                 if case.lesion_id in plotted_lesions:
                     continue
@@ -2020,218 +2288,16 @@ def main() -> None:
             or loaded.family not in EMBEDDING_SUPPORTED_FAMILIES
         ):
             continue
-
-        if embedding_trajectory is None or embedding_model_idx is None:
-            raise RuntimeError("Embedding trajectory setup was not completed.")
-        embedding_case = EvaluationCase(
-            f"{EMBEDDING_TRAJECTORY[0]}_{EMBEDDING_TRAJECTORY[1]}",
-            embedding_trajectory,
-            "trajectory",
-            embedding_heldout_dates[-1],
-            None,
-            tuple(embedding_support_dates),
-        )
-
-        if loaded.family == "plstm":
-            # Nothing to fit: the Point-LSTM conditions on the lesion's own
-            # observed scans. Each held-out scan is predicted from the support
-            # scans, the same information the fitted models get.
-            zero_embedding = _point_lstm_zero_embedding(loaded, device)
-            plstm_rows = [
-                (tuple(embedding_support_dates), date)
-                for date in embedding_heldout_dates
-            ]
-            for history_dates, date in _print_progress(
-                plstm_rows, "Evaluating plstm trajectory forecast", "timepoints"
-            ):
-                trajectory_case = EvaluationCase(
-                    embedding_case.lesion_id,
-                    embedding_trajectory,
-                    "trajectory",
-                    date,
-                    None,
-                    history_dates,
-                )
-                infer = lambda target_volume: _infer_point_lstm(
-                    loaded,
-                    trajectory_case,
-                    target_volume,
-                    embedding_model_idx,
-                    point_lstm_caches[loaded.run_id],
-                    args.resolution,
-                    args.chunk_size,
-                    device,
-                    embedding_override=zero_embedding,
-                )
-                sums = cached_result(
-                    "plstm_embedding",
-                    loaded.run_id,
-                    trajectory_case,
-                    infer,
-                    inference_key=(
-                        "observed-history-zero-embedding"
-                        if zero_embedding is not None
-                        else "observed-history"
-                    ),
-                )
-                record_result("plstm_embedding", loaded.run_id, trajectory_case, sums)
-            if args.plot_contact_sheets:
-                _plot_point_lstm_contact_sheet(
-                    loaded,
-                    embedding_case.lesion_id,
-                    embedding_trajectory,
-                    plstm_rows,
-                    embedding_model_idx,
-                    point_lstm_caches[loaded.run_id],
-                    args.output.with_name(f"{args.output.stem}_contact_sheets")
-                    / f"plstm_embedding_{embedding_case.lesion_id}.png",
-                    device,
-                    embedding_override=zero_embedding,
-                )
-            embedding_metrics = _summary_metrics(rows, "plstm_embedding")
-            if embedding_metrics:
-                mlflow.log_metrics(embedding_metrics)
-            continue
-
-        # Region prior (INR/NODE): box from the support scans only, as in
-        # new_patient_fit.py. Restored afterwards.
-        region_prior = getattr(loaded.model, "region_prior", None)
-        saved_region_box = None
-        if region_prior is not None:
-            saved_region_box = region_prior.get_box(embedding_model_idx)
-            embedding_box = support_box(embedding_trajectory, embedding_support_dates)
-            if embedding_box is not None:
-                region_prior.set_box(embedding_model_idx, embedding_box)
-
-        embedding_path = _embedding_cache_path(
-            loaded, args, embedding_support_dates, device
-        )
-        if embedding_path.is_file():
-            print(f"Loading cached {loaded.family} embedding from {embedding_path}.")
-        else:
-            print(
-                f"Fitting frozen-network embedding for {loaded.family} on "
-                f"{EMBEDDING_TRAJECTORY[0]}_{EMBEDDING_TRAJECTORY[1]} using "
-                f"{len(embedding_support_dates)} support scan(s) and "
-                f"{args.embedding_samples_per_epoch} sampled example(s) per epoch."
-            )
-
-        training_ids = training_lesion_ids(
-            int(_literal_param(loaded.params, "lesion_trajectories_with_more_than_n_scans", 6)),
-            bool(_literal_param(loaded.params, "use_only_growing_lesions", True)),
-        )
-        if embedding_model_idx in training_ids:
-            raise ValueError(
-                f"{embedding_case.lesion_id} is a training lesion of {loaded.run_id}; "
-                "the embedding test needs an unseen lesion."
-            )
-        embedding_basis_rows = basis_rows(
-            loaded.model,
-            _embedding_module(loaded.model),
-            training_ids,
-            exclude_id=embedding_model_idx,
-        )
-        print(f"{loaded.family} embedding basis: {len(embedding_basis_rows)} trained rows.")
-
-        def fit_embedding() -> torch.Tensor:
-            _seed_embedding_fit(args.embedding_seed)
-            return _fit_embedding(
-                loaded,
-                embedding_case,
-                0,
-                embedding_lstm_datasets.get(loaded.run_id),
-                args.embedding_epochs,
-                args.embedding_combination_epochs,
-                args.embedding_lr,
-                args.embedding_batch_size,
-                args.embedding_samples_per_epoch,
-                device,
-                continuous_patient_idx=embedding_model_idx,
-                basis_row_indices=embedding_basis_rows,
-            )
-
-        fitted_embedding = _load_or_fit_embedding(
-            embedding_path, device, fit_embedding
-        )
-        fitted_embedding_key = _embedding_fingerprint(fitted_embedding)
-        if args.plot_contact_sheets:
-            output_path = args.output.with_name(
-                f"{args.output.stem}_contact_sheets"
-            ) / f"{loaded.family}_embedding_{embedding_case.lesion_id}.png"
-            if loaded.family == "lstm":
-                _plot_lstm_contact_sheet(
-                    loaded.model,
-                    embedding_trajectory,
-                    embedding_lstm_datasets[loaded.run_id],
-                    0,
-                    output_path,
-                    device,
-                    embedding_override=fitted_embedding,
-                )
-            else:
-                _plot_continuous_contact_sheet(
-                    loaded.model,
-                    embedding_trajectory,
-                    embedding_model_idx,
-                    output_path,
-                    device,
-                    embedding_override=fitted_embedding,
-                )
-
-        for date in _print_progress(
-            embedding_heldout_dates,
-            f"Evaluating {loaded.family} fitted embedding (held-out scans)",
-            "timepoints",
+        prefit_embeddings(loaded)
+        for info in _print_progress(
+            embedding_cases,
+            f"{loaded.family} new-lesion embedding tests",
+            "cases",
         ):
-            trajectory_case = EvaluationCase(
-                embedding_case.lesion_id,
-                embedding_trajectory,
-                "trajectory",
-                date,
-                None,
-                tuple(embedding_support_dates),
-            )
-            if loaded.family == "lstm":
-                infer = lambda target_volume: _infer_lstm(
-                    loaded,
-                    trajectory_case,
-                    target_volume,
-                    0,
-                    embedding_lstm_datasets[loaded.run_id],
-                    args.resolution,
-                    args.chunk_size,
-                    device,
-                    embedding_override=fitted_embedding,
-                )
-            else:
-                infer = lambda target_volume: _infer_continuous_model(
-                    loaded,
-                    target_volume,
-                    embedding_model_idx,
-                    args.resolution,
-                    args.chunk_size,
-                    device,
-                    embedding_override=fitted_embedding,
-                )
-            adapted_sums = cached_result(
-                f"{loaded.family}_embedding",
-                loaded.run_id,
-                trajectory_case,
-                infer,
-                inference_key=fitted_embedding_key,
-            )
-            record_result(
-                f"{loaded.family}_embedding",
-                loaded.run_id,
-                trajectory_case,
-                adapted_sums,
-            )
-
+            run_embedding_case(loaded, info)
         embedding_metrics = _summary_metrics(rows, f"{loaded.family}_embedding")
         if embedding_metrics:
             mlflow.log_metrics(embedding_metrics)
-        if region_prior is not None:
-            region_prior.set_box(embedding_model_idx, saved_region_box)
 
     for model_name in BASELINE_NAMES:
         for case in _print_progress(
@@ -2250,8 +2316,10 @@ def main() -> None:
                     growth_rate,
                     args.resolution,
                     args.chunk_size,
+                    anchor=_baseline_anchor(model_name),
                 ),
                 growth_rate=growth_rate,
+                inference_key=DILATION_CACHE_KEY,
             )
             record_result(
                 model_name,
@@ -2263,59 +2331,51 @@ def main() -> None:
         baseline_metrics = _summary_metrics(rows, model_name)
         if baseline_metrics:
             mlflow.log_metrics(baseline_metrics)
-        if (
-            not args.skip_embedding_test
-            and embedding_trajectory is not None
-            and embedding_dilation_growth_rate is not None
-        ):
-            embedding_growth_rate = _baseline_growth_rate(
-                model_name, global_growth_rate, embedding_dilation_growth_rate
-            )
+        if embedding_cases:
             embedding_model_name = f"{model_name}_embedding"
-            for date in _print_progress(
-                embedding_heldout_dates,
-                f"Evaluating {embedding_model_name} (held-out scans)",
-                "timepoints",
+            for info in _print_progress(
+                [info for info in embedding_cases if info["heldout_scans"] > 0],
+                f"Evaluating {embedding_model_name}",
+                "cases",
             ):
-                embedding_case = EvaluationCase(
-                    f"{EMBEDDING_TRAJECTORY[0]}_{EMBEDDING_TRAJECTORY[1]}",
-                    embedding_trajectory,
-                    "trajectory",
-                    date,
-                    None,
-                    tuple(embedding_support_dates),
+                embedding_growth_rate = _baseline_growth_rate(
+                    model_name, global_growth_rate, info["growth_rate"]
                 )
-                sums = cached_result(
-                    embedding_model_name,
-                    "computed",
-                    embedding_case,
-                    lambda target_volume: _infer_dilation_baseline(
-                        embedding_case,
-                        target_volume,
-                        embedding_growth_rate,
-                        args.resolution,
-                        args.chunk_size,
-                    ),
-                    growth_rate=embedding_growth_rate,
-                )
-                record_result(
-                    embedding_model_name,
-                    "computed",
-                    embedding_case,
-                    sums,
-                    growth_rate=embedding_growth_rate,
-                )
+                for date in info["heldout_dates"]:
+                    case = _embedding_case(info, date)
+                    sums = cached_result(
+                        embedding_model_name,
+                        "computed",
+                        case,
+                        lambda target_volume, case=case, rate=embedding_growth_rate: _infer_dilation_baseline(
+                            case, target_volume, rate, args.resolution, args.chunk_size,
+                            anchor=_baseline_anchor(model_name),
+                        ),
+                        growth_rate=embedding_growth_rate,
+                        inference_key=DILATION_CACHE_KEY,
+                    )
+                    record_result(
+                        embedding_model_name, "computed", case, sums,
+                        growth_rate=embedding_growth_rate,
+                    )
             embedding_metrics = _summary_metrics(rows, embedding_model_name)
             if embedding_metrics:
                 mlflow.log_metrics(embedding_metrics)
 
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    with args.output.open("w", newline="", encoding="utf-8") as file:
+    results_path = artifact_dir / "validation_arena_results.csv"
+    with results_path.open("w", newline="", encoding="utf-8") as file:
         writer = csv.DictWriter(file, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
-
-    print(f"\nPer-target results written to {args.output}")
+    if embedding_cases:
+        (artifact_dir / "embedding_cases.json").write_text(json.dumps([
+            {key: value for key, value in info.items() if key != "trajectory"}
+            for info in embedding_cases
+        ], indent=2))
+    if args.output is not None:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(results_path, args.output)
+        print(f"\nPer-target results also copied to {args.output}")
     model_names_to_summarize = []
     for loaded in models:
         model_names = [loaded.family]
@@ -2326,13 +2386,13 @@ def main() -> None:
             model_names.append(f"{loaded.family}_embedding")
         model_names_to_summarize.extend(model_names)
     model_names_to_summarize.extend(BASELINE_NAMES)
-    if not args.skip_embedding_test and embedding_trajectory is not None:
+    if embedding_cases:
         model_names_to_summarize.extend(
             f"{name}_embedding" for name in BASELINE_NAMES
         )
     for model_name in model_names_to_summarize:
         splits = (
-            ("trajectory",)
+            ("trajectory", "extrapolation")
             if model_name.endswith("_embedding")
             else ("interpolation", "extrapolation")
         )
@@ -2393,9 +2453,10 @@ def main() -> None:
     }
     if summary_params:
         mlflow.log_params(summary_params)
-    mlflow.log_artifact(str(args.output))
+    # Everything this run produced (results CSV, embedding cases, contact sheets)
+    mlflow.log_artifacts(str(artifact_dir))
     print(
-        "Logged validation parameters and per-target CSV to MLflow "
+        "Logged validation parameters, per-target CSV and plots to MLflow "
         f"experiment 'Validation' (run {mlflow.active_run().info.run_id})."
     )
     mlflow.end_run()

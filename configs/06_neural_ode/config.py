@@ -19,7 +19,7 @@ class Config:
     pin_memory = True
     persistent_workers = True
 
-    lesion_trajectories_with_more_than_n_scans = 5
+    lesion_trajectories_with_more_than_n_scans = 6
     use_only_growing_lesions = True
 
     # with that the same lesions can be in the same training batch

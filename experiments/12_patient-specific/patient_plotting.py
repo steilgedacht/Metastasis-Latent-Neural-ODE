@@ -19,6 +19,7 @@ from scipy.ndimage import zoom
 os.chdir(Path(__file__).resolve().parents[2])
 
 from utils.paths import DatasetPaths
+from utils.dataloader_patient import patient_first_date
 
 
 class PatientPlottingSample:
@@ -112,11 +113,8 @@ def _load_patient_union(sample, date, expected_shape=None, expected_affine=None)
 
 
 def _patient_first_date(sample):
-    return min(
-        datetime.strptime(str(date), "%Y-%m-%d")
-        for trajectory in sample.trajectories
-        for date in trajectory.dates
-    )
+    # same time origin as the patient-wise training files: the patient's first scan
+    return patient_first_date(sample.patient_id)
 
 
 def _selected_dates(sample, max_dates=12):

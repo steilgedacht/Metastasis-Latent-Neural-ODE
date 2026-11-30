@@ -24,8 +24,8 @@ import torch
 from mlflow.tracking import MlflowClient
 
 import train_ode as lesion_training
-from utils import model_neural_ode_translation_validation
-from utils import model_neural_ode_validation
+from utils import model_neural_ode_translation
+from utils import model_neural_ode
 from utils.mri_dataloader import MRI_Dataloader
 
 
@@ -57,9 +57,9 @@ def _run_param(params, name, default):
 
 def _load_model(model_uri, device):
     compatibility_modules = {
-        "utils.model_neural_ode": model_neural_ode_validation,
+        "utils.model_neural_ode": model_neural_ode,
         "utils.model_neural_ode_translation": (
-            model_neural_ode_translation_validation
+            model_neural_ode_translation
         ),
     }
     original_modules = {

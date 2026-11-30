@@ -185,10 +185,16 @@ def train_inr(
         lr=config.lr, 
         weight_decay=config.weight_decay
     )
-    scheduler = optim.lr_scheduler.CosineAnnealingLR(
+    # scheduler = optim.lr_scheduler.CosineAnnealingLR(
+    #     optimizer, 
+    #     T_max=config.epochs, 
+    #     eta_min=config.scheduler_eta_min
+    # )
+    scheduler = optim.lr_scheduler.CosineAnnealingWarmRestarts(
         optimizer, 
-        T_max=config.epochs, 
-        eta_min=config.scheduler_eta_min
+        25, 
+        T_mult=3,
+        eta_min=config.scheduler_eta_min, 
     )
     criterion = config.loss_fn
 

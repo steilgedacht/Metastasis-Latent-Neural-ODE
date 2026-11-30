@@ -121,6 +121,9 @@ def validate_patient_polation(data_loader, text, plot, global_step, criterion):
     if text == "Valid Extrapolation" and plot:
         lesion_training.plot_extrapolation_time(loss_t_pairs, global_step)
 
+    # train_inr compares this against the best value to keep the best model
+    return 1.0 - mean_dice
+
 
 def train_patientwise(
     model,
@@ -184,16 +187,19 @@ def main():
         trajectories = mri_dataloader.cache_lesion_trajectories
         if trajectories is None:
             raise RuntimeError("No lesion trajectories were loaded.")
-        training_trajectories = (
-            trajectories * config.training_dataset_samples_duplication_factor
-        )
+        training_trajectories = trajectories
 
+        # Prepared patient files (experiments/12_patient-specific/prepare_yale_patient_wise.py);
+        # patients = the patients of the selected trajectories.
         train_dataset = config.train_dataset_class(
-            training_trajectories,
+            trajectories,
             dialation_iterations=config.dialation_iterations,
             device=config.device,
             background_samples=config.background_samples,
             oversample_positive_samples=config.oversample_positive_samples,
+            samples_per_patient=config.training_dataset_samples_duplication_factor,
+            interval_sample_fraction=getattr(config, "interval_sample_fraction", 0.3),
+            border_fraction=getattr(config, "border_fraction", 0.5),
         )
         train_loader = DataLoader(
             train_dataset,
@@ -224,12 +230,22 @@ def main():
 
         plotting_dataset = patient_plotting.PatientPlottingDataset(trajectories)
 
-        max_embedding_id = max(
-            train_dataset.get_embedding_id(trj) for trj in trajectories
-        )
+        max_embedding_id = train_dataset.max_embedding_id()
         model_params = dict(config.model_params)
         model_params.setdefault("num_patients", int(max_embedding_id) + 1)
         model = config.model(trajectories=training_trajectories, **model_params)
+
+        # Warm start: copy the weights of a saved MLflow model into the freshly
+        # built model (this config's architecture must match).
+        warm_start_model_uri = getattr(config, "warm_start_model_uri", None)
+        if warm_start_model_uri:
+            model_dir = warm_start_model_uri
+            if model_dir.endswith("/data/model.pth"):  # MLmodel directory, not the file
+                model_dir = model_dir[: -len("/data/model.pth")]
+            source = mlflow.pytorch.load_model(model_dir, map_location="cpu")
+            model.load_state_dict(source.state_dict())
+            del source
+            print(f"Warm start from {model_dir}")
 
         mlflow.log_params(
             {
