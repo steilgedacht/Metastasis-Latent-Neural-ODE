@@ -29,7 +29,11 @@ class Config:
     #   "patient_cutoff"  no information from the evaluation dates of any lesion: the patient's
     #                     scans from the first extrapolation date on and the interpolation scans
     #                     are dropped for all lesions (needs: prepare_yale_patient_wise.py --protocol patient_cutoff)
-    validation_protocol = "lesion"
+    #   "lesion_copy_cutoff"  the patient as in "lesion", plus one copy with its own embedding per
+    #                     evaluation lesion, cut at that lesion's evaluation dates; the lesion is
+    #                     evaluated with its copy's embedding, so no data is lost
+    #                     (needs: prepare_yale_patient_wise.py --protocol lesion_copy_cutoff)
+    validation_protocol = "lesion_copy_cutoff"
     # share of samples drawn at a random time between two scans (background only)
     interval_sample_fraction = 0.3
     # share of the negatives taken from the lesion border (dilation <= dialation_iterations)
@@ -55,7 +59,7 @@ class Config:
 
     """ Training parameters """
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    epochs = 350
+    epochs = 450
     background_samples = 3000
     lr = 1e-4
     weight_decay = 1e-6
@@ -104,7 +108,8 @@ class Config:
     model_save_name = "lesion_ode_model"
 
     # Initialise from a saved model (None = random init); the architecture above must match
-    warm_start_model_uri = "mlflow-artifacts:/8/1419f95e706148bd8500ff6e811d39b5/artifacts/best_model/data/model.pth"
+    # warm_start_model_uri = "mlflow-artifacts:/8/1419f95e706148bd8500ff6e811d39b5/artifacts/best_model/data/model.pth"
+    warm_start_model_uri = None
 
     """ Logging parameters """
     train_log_interval = 10

@@ -9,8 +9,12 @@ class Loss_BCE_Dice_TV:
         pos_weight=1.0,
         device=None,
         use_dynamic_pos_weight=False,
+        max_pos_weight=None,
     ):
         self.pos_weight = pos_weight
+        # Upper limit for the dynamic pos weight (None = no limit). Keeps batches
+        # with only a few positives from getting huge weights.
+        self.max_pos_weight = max_pos_weight
         self.use_dynamic_pos_weight = use_dynamic_pos_weight
         self.current_pos_weight = pos_weight
         self.lambda_space = lambda_space
@@ -35,6 +39,8 @@ class Loss_BCE_Dice_TV:
             self.current_pos_weight = max(
                 1.0, negative_pixels / (positive_pixels + 1e-7)
             )
+            if self.max_pos_weight is not None:
+                self.current_pos_weight = min(self.current_pos_weight, self.max_pos_weight)
         else:
             self.current_pos_weight = self.pos_weight
 

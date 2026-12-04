@@ -42,6 +42,36 @@ def load_patient_plotting():
 patient_plotting = load_patient_plotting()
 
 
+def load_warm_start(model, source_state):
+    """Copy the weights of a saved model into `model`.
+
+    Tables with one row per embedding id (patient embedding, region prior) may
+    have more rows now, e.g. for the evaluation copies of lesion_copy_cutoff:
+    the saved rows are copied, the new rows keep their random init. They are
+    deliberately not started from their source patient's row: that row was
+    trained on the patient's later scans, which the copy must not see.
+    """
+    target_state = model.state_dict()
+    grown = []
+    for key, value in source_state.items():
+        if key not in target_state:
+            raise KeyError(f"Warm start: {key} is not in the model")
+        target = target_state[key]
+        if value.shape == target.shape:
+            target.copy_(value)
+        elif value.dim() >= 1 and value.shape[1:] == target.shape[1:] and value.shape[0] < target.shape[0]:
+            target[: value.shape[0]].copy_(value)
+            grown.append(f"{key} {value.shape[0]} -> {target.shape[0]} rows")
+        else:
+            raise ValueError(f"Warm start: shape of {key} differs: {tuple(value.shape)} -> {tuple(target.shape)}")
+    missing = set(target_state) - set(source_state)
+    if missing:
+        raise KeyError(f"Warm start: no saved weights for {sorted(missing)}")
+    model.load_state_dict(target_state)
+    if grown:
+        print(f"Warm start: {grown}; new rows (evaluation copies) start from random init")
+
+
 def validate_patient_polation(data_loader, text, plot, global_step, criterion):
     del criterion
     global config, model
@@ -249,7 +279,7 @@ def main():
             if model_dir.endswith("/data/model.pth"):  # MLmodel directory, not the file
                 model_dir = model_dir[: -len("/data/model.pth")]
             source = mlflow.pytorch.load_model(model_dir, map_location="cpu")
-            model.load_state_dict(source.state_dict())
+            load_warm_start(model, source.state_dict())
             del source
             print(f"Warm start from {model_dir}")
 
@@ -267,6 +297,7 @@ def main():
             }
         )
         mlflow.log_artifact(args.config)
+        lesion_training.log_config_files(config)
         mlflow.log_artifact(os.path.basename(__file__))
 
         losses = train_patientwise(

@@ -27,9 +27,13 @@ PATIENT_WISE_ROOT = Path("data/further_datasets/yale_patient_wise")
 #   lesion:          only the evaluation lesion is hidden on its evaluation scans
 #   patient_cutoff:  the patient's scans from the first extrapolation date on and
 #                    the interpolation scans are dropped for all lesions
+#   lesion_copy_cutoff: the patient as in "lesion", plus one copy (own embedding) per
+#                    evaluation lesion, cut at that lesion's evaluation dates; the
+#                    lesion is evaluated with the copy's embedding
 PATIENT_WISE_ROOTS = {
     "lesion": PATIENT_WISE_ROOT,
     "patient_cutoff": Path("data/further_datasets/yale_patient_wise_cutoff"),
+    "lesion_copy_cutoff": Path("data/further_datasets/yale_patient_wise_copy"),
 }
 
 
@@ -50,6 +54,30 @@ def load_patient_index(root=str(PATIENT_WISE_ROOT)):
             " (with --protocol patient_cutoff for the cutoff data)"
         )
     return json.loads(path.read_text())
+
+
+def _patient_to_idx():
+    with open(DatasetPaths().patient_to_idx(), "r") as file:
+        return json.load(file)
+
+
+def training_embedding_id(file_id, root=str(PATIENT_WISE_ROOT), patient_to_idx=None):
+    """Embedding id of a training file (patient or evaluation copy)."""
+    entry = load_patient_index(root).get(file_id, {})
+    if "embedding_id" in entry:
+        return int(entry["embedding_id"])
+    patient_to_idx = patient_to_idx or _patient_to_idx()
+    return int(patient_to_idx[entry.get("source_patient_id", file_id)])
+
+
+def evaluation_embedding_id(patient_id, label_id, root=str(PATIENT_WISE_ROOT), patient_to_idx=None):
+    """Embedding a lesion is evaluated with: its evaluation copy if the data has
+    one (lesion_copy_cutoff), otherwise the patient's embedding."""
+    for entry in load_patient_index(root).values():
+        if entry.get("source_patient_id") == patient_id and entry.get("copy_of_lesion") == int(label_id):
+            return int(entry["embedding_id"])
+    patient_to_idx = patient_to_idx or _patient_to_idx()
+    return int(patient_to_idx[patient_id])
 
 
 def patient_first_date(patient_id, root=str(PATIENT_WISE_ROOT)):
@@ -128,6 +156,11 @@ class PatientDataset(Dataset):
                 patients = [p for p, e in self.index.items() if e["in_lesionwise_training"]]
             else:
                 raise ValueError(f"Unknown patient_selection: {patient_selection}")
+        # evaluation copies (lesion_copy_cutoff) belong to their source patient
+        patients = set(patients) | {
+            p for p, e in self.index.items()
+            if e.get("copy_of_lesion") is not None and e.get("source_patient_id") in set(patients)
+        }
         missing = sorted(set(patients) - set(self.index))
         if missing:
             raise ValueError(f"Patients without prepared file: {missing[:5]} ({len(missing)})")
@@ -140,8 +173,9 @@ class PatientDataset(Dataset):
         return len(self.patient_ids) * self.samples_per_patient
 
     def get_embedding_id(self, patient):
+        """Embedding id of a training file id (patient or evaluation copy) or a trajectory."""
         patient_id = patient if isinstance(patient, str) else patient.patient_id
-        return np.int64(self.patient_to_idx[patient_id])
+        return np.int64(training_embedding_id(patient_id, str(self.root), self.patient_to_idx))
 
     def max_embedding_id(self):
         return max(int(self.get_embedding_id(p)) for p in self.patient_ids)
@@ -316,7 +350,8 @@ class PatientLesionCropValidationDataset(Dataset):
         return len(self.trajectories)
 
     def get_embedding_id(self, trj):
-        return np.int64(self.patient_to_idx[trj.patient_id])
+        # lesion_copy_cutoff: the evaluation copy's embedding, else the patient's
+        return np.int64(evaluation_embedding_id(trj.patient_id, trj.label_id, str(self.root), self.patient_to_idx))
 
     def __getitem__(self, idx):
         days_from_extrapolation, date, trj = self.trajectories[idx]

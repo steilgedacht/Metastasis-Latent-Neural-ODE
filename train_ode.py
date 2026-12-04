@@ -1,4 +1,3 @@
-import importlib.util
 from pathlib import Path
 import torch
 import torch.optim as optim
@@ -10,6 +9,7 @@ from utils.mri_dataloader import MRI_Dataloader
 from utils.region_prior import attach_region_boxes
 from utils.compute_tracker import TrainingComputeTracker, samples_per_epoch
 from utils.schedulers import build_scheduler
+from utils.config_loading import load_config, log_config_files
 from utils.dataloader import Validation_Extrapolation_LesionDataset, Validation_Interpolation_LesionDataset, Plotting_LesionDataset
 from utils.train_plotting import *
 from utils.grid_validation import evaluator_from_config, grid_validation_metrics, lesion_validation_cases
@@ -33,13 +33,6 @@ def check_if_mlflow_is_running(config):
         shutil.os.system("tmux new-session -d -s mlflow_server 'mlflow server --port 5124'")
         print("Starting Mlflow in a new tmux session...")
         time.sleep(5)
-
-def load_config(config_path: str):
-    config_file = Path(config_path)
-    spec = importlib.util.spec_from_file_location(config_file.stem, config_file)
-    config_module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(config_module)
-    return config_module.Config()
 
 
 def _dataset_item_to_trajectory_and_date(item):
@@ -458,6 +451,7 @@ if __name__ == "__main__":
             **{key: getattr(config, key) for key in dir(config) if not key.startswith("_")}
         })
         mlflow.log_artifact(args.config)
+        log_config_files(config)
         mlflow.log_artifact(os.path.basename(__file__))
 
         losses = train_inr(

@@ -82,6 +82,15 @@ patient_cutoff (output yale_patient_wise_cutoff/)
     On the remaining scans the evaluation lesions are normal labels.
     days stay relative to the patient's original first scan, so time is the
     same as in the lesion protocol and in validation.
+lesion_copy_cutoff (output yale_patient_wise_copy/)
+    The patient itself as in the lesion protocol, plus one copy per evaluation
+    lesion L (file / patient id "<patient>__eval<L>", its own embedding id,
+    see index.json "embedding_id"). The copy holds all lesions of the patient,
+    but only the scans before L's first extrapolation date and without L's
+    interpolation scan; other evaluation lesions of the patient stay hidden on
+    their evaluation scans. L is evaluated with the copy's embedding, so no
+    information from its evaluation dates (of any lesion) reaches it except
+    through the shared network weights.
 
 Usage:
     python experiments/12_patient-specific/prepare_yale_patient_wise.py [--protocol lesion|patient_cutoff] [--workers 6] [--plot 20] [--redo]
@@ -110,6 +119,7 @@ VALIDATION_JSON = Path("experiments/05_data_visualizer/validation_lesions_2.json
 OUT_DIRS = {
     "lesion": Path("data/further_datasets/yale_patient_wise"),
     "patient_cutoff": Path("data/further_datasets/yale_patient_wise_cutoff"),
+    "lesion_copy_cutoff": Path("data/further_datasets/yale_patient_wise_copy"),
 }
 OUT = OUT_DIRS["lesion"]          # set in main() from --protocol
 PATIENTS_OUT = OUT / "patients"
@@ -169,23 +179,47 @@ def _load_validation():
     return per_patient
 
 
-def _held_out_scans(patient_id, lesion, sample, dates, lesion_info):
-    """Scan indices on which `lesion` is held out."""
+def _check_evaluation_dates(patient_id, validation, all_dates, lesion_info):
+    for l, sample in validation.items():
+        if sample is None or l not in lesion_info:
+            continue
+        dates = [str(d) for d in sample["extrapolation_dates"]]
+        interpolation = int(sample["interpolation"])
+        if interpolation >= 0:
+            dates.append(lesion_info[l]["allowed_dates"][interpolation])
+        missing = [d for d in dates if d not in all_dates]
+        if missing:
+            raise ValueError(f"{patient_id}_{l}: evaluation dates {missing} are no scans")
+
+
+def _held_out_scans(lesion, sample, dates, lesion_info):
+    """Indices (into `dates`, which may be a subset of the patient's scans) of
+    the scans on which `lesion` is held out."""
     if sample is None:
         return set(range(len(dates)))
     held = set()
     interpolation = int(sample["interpolation"])
     if interpolation >= 0:
-        growth_dates = lesion_info[lesion]["allowed_dates"]
-        held.add(dates.index(growth_dates[interpolation]))
+        date = lesion_info[lesion]["allowed_dates"][interpolation]
+        if date in dates:
+            held.add(dates.index(date))
     extrapolation = [str(d) for d in sample["extrapolation_dates"]]
-    missing = [d for d in extrapolation if d not in dates]
-    if missing:
-        raise ValueError(f"{patient_id}_{lesion}: extrapolation dates {missing} are no scans")
     if extrapolation:
         first = min(extrapolation)
         held |= {s for s, d in enumerate(dates) if d >= first}
     return held
+
+
+def _lesion_dropped_dates(lesion, sample, all_dates, lesion_info):
+    """lesion_copy_cutoff protocol: dates removed in the copy of one evaluation lesion."""
+    dropped = set()
+    interpolation = int(sample["interpolation"])
+    if interpolation >= 0:
+        dropped.add(lesion_info[lesion]["allowed_dates"][interpolation])
+    if sample["extrapolation_dates"]:
+        first = min(str(d) for d in sample["extrapolation_dates"])
+        dropped |= {d for d in all_dates if d >= first}
+    return dropped
 
 
 def _cutoff_dropped_dates(patient_id, validation, dates, lesion_info):
@@ -220,30 +254,14 @@ def _growth_scans(patient_id):
 # ---------------------------------------------------------------------------
 # per patient
 # ---------------------------------------------------------------------------
-def prepare_patient(patient_id, validation, redo=False, protocol="lesion", patients_out=None):
-    patients_out = Path(patients_out) if patients_out is not None else PATIENTS_OUT
-    out_path = patients_out / f"{patient_id}.npz"
+def copy_id(patient_id, lesion):
+    return f"{patient_id}__eval{lesion}"
+
+
+def _load_volumes(patient_id, all_dates):
     patient_dir = PREDICTIONS / patient_id
-    all_dates = sorted(d.name for d in patient_dir.iterdir() if d.is_dir() and d.name.startswith("20"))
-
-    lesion_info = _growth_scans(patient_id)
-    if out_path.exists() and not redo:
-        with np.load(out_path) as f:
-            return _index_entry(patient_id, f, lesion_info, validation, patients_out)
-
-    if protocol == "lesion":
-        dropped = set()
-    elif protocol == "patient_cutoff":
-        dropped = _cutoff_dropped_dates(patient_id, validation, all_dates, lesion_info)
-    else:
-        raise ValueError(f"Unknown protocol: {protocol}")
-    dates = [d for d in all_dates if d not in dropped]
-    S = len(dates)
-    if S == 0:
-        raise ValueError(f"{patient_id}: no scans left")
-
-    traj, untracked, affine = [], [], None
-    for d in dates:
+    traj, untracked, affine, shape = [], [], None, None
+    for d in all_dates:
         image = nib.load(patient_dir / d / "trajectory.nii.gz")
         t = np.asarray(image.dataobj).astype(np.uint8)
         seg = np.asarray(nib.load(patient_dir / d / "registered_proc_seg.nii.gz").dataobj) > 0
@@ -255,18 +273,70 @@ def prepare_patient(patient_id, validation, redo=False, protocol="lesion", patie
             raise ValueError(f"{patient_id} {d}: registered_proc_seg shape {seg.shape} != {shape}")
         traj.append(t)
         untracked.append(seg & (t == 0))
+    return traj, untracked, affine, shape
+
+
+def _jobs(patient_id, validation, all_dates, lesion_info, protocol):
+    """Files to write for one patient: (file id, dropped dates, evaluation lesion of a copy)."""
+    if protocol == "lesion":
+        return [(patient_id, set(), None)]
+    if protocol == "patient_cutoff":
+        return [(patient_id, _cutoff_dropped_dates(patient_id, validation, all_dates, lesion_info), None)]
+    if protocol == "lesion_copy_cutoff":
+        jobs = [(patient_id, set(), None)]
+        for l, sample in sorted(validation.items()):
+            if sample is not None and l in lesion_info:
+                jobs.append((copy_id(patient_id, l), _lesion_dropped_dates(l, sample, all_dates, lesion_info), l))
+        return jobs
+    raise ValueError(f"Unknown protocol: {protocol}")
+
+
+def prepare_patient(patient_id, validation, redo=False, protocol="lesion", patients_out=None):
+    """Write the training file(s) of one patient; returns {file id: index entry}."""
+    patients_out = Path(patients_out) if patients_out is not None else PATIENTS_OUT
+    patient_dir = PREDICTIONS / patient_id
+    all_dates = sorted(d.name for d in patient_dir.iterdir() if d.is_dir() and d.name.startswith("20"))
+    lesion_info = _growth_scans(patient_id)
+    _check_evaluation_dates(patient_id, validation, all_dates, lesion_info)
+
+    entries, volumes = {}, None
+    for out_id, dropped, copy_of in _jobs(patient_id, validation, all_dates, lesion_info, protocol):
+        out_path = patients_out / f"{out_id}.npz"
+        if out_path.exists() and not redo:
+            with np.load(out_path) as f:
+                entries[out_id] = _index_entry(out_id, f, lesion_info, validation, patients_out, patient_id, copy_of)
+            continue
+        if volumes is None:
+            volumes = _load_volumes(patient_id, all_dates)
+        data = _build(patient_id, out_id, all_dates, dropped, volumes, validation, lesion_info, protocol)
+        tmp = out_path.with_suffix(".tmp.npz")
+        np.savez_compressed(tmp, **data)
+        tmp.replace(out_path)
+        entries[out_id] = _index_entry(out_id, data, lesion_info, validation, patients_out, patient_id, copy_of)
+    return entries
+
+
+def _build(patient_id, out_id, all_dates, dropped, volumes, validation, lesion_info, protocol):
+    all_traj, all_untracked, affine, shape = volumes
+    keep = [i for i, d in enumerate(all_dates) if d not in dropped]
+    if not keep:
+        raise ValueError(f"{out_id}: no scans left")
+    dates = [all_dates[i] for i in keep]
+    traj = [all_traj[i] for i in keep]
+    untracked = [all_untracked[i] for i in keep]
+    S = len(dates)
 
     lesion_ids = sorted({int(v) for t in traj for v in np.unique(t) if v > 0})
-    # lesion protocol: evaluation lesions are held out on their evaluation scans.
+    # lesion / lesion_copy_cutoff: evaluation lesions are held out on those of
+    # their evaluation scans that are left (none for the lesion of a copy).
     # patient_cutoff: those scans are gone, only fully hidden lesions remain held out.
-    held = {l: _held_out_scans(patient_id, l, sample, dates, lesion_info)
-            for l, sample in validation.items()
-            if l in lesion_ids and (protocol == "lesion" or sample is None)}
+    held = {l: h for l, sample in validation.items()
+            if l in lesion_ids and (protocol != "patient_cutoff" or sample is None)
+            for h in [_held_out_scans(l, sample, dates, lesion_info)] if h}
     hidden_ids = sorted(l for l, h in held.items() if len(h) == S)
     val_ids = sorted(l for l, sample in validation.items()
                      if sample is not None and l in lesion_ids and l not in hidden_ids)
     label_ids = [l for l in lesion_ids if l not in hidden_ids]
-
     # U_L: union of a held-out lesion over all of its scans
     union = {}
     for l in held:
@@ -335,7 +405,8 @@ def prepare_patient(patient_id, validation, redo=False, protocol="lesion", patie
     days = np.array([(datetime.strptime(d, "%Y-%m-%d") - first).days for d in dates], np.int32)
 
     data = dict(
-        patient_id=patient_id, first_date=all_dates[0], dates=np.array(dates), days=days,
+        patient_id=out_id, source_patient_id=patient_id,
+        first_date=all_dates[0], dates=np.array(dates), days=days,
         protocol=protocol, dropped_dates=np.array(sorted(dropped), dtype="<U10"),
         shape=np.array(shape, np.int32), affine=np.asarray(affine, np.float64),
         lesion_ids=np.array(label_ids, np.int32), validation_lesion_ids=np.array(val_ids, np.int32),
@@ -352,13 +423,11 @@ def prepare_patient(patient_id, validation, redo=False, protocol="lesion", patie
     ]:
         data[name], off = _pack(arrays, dtype)
         data[name.rsplit("_", 1)[0] + "_off"] = off
-    tmp = out_path.with_suffix(".tmp.npz")
-    np.savez_compressed(tmp, **data)
-    tmp.replace(out_path)
-    return _index_entry(patient_id, data, lesion_info, validation, patients_out)
+    return data
 
 
-def _index_entry(patient_id, f, lesion_info, validation, patients_out):
+def _index_entry(patient_id, f, lesion_info, validation, patients_out, source_patient_id=None, copy_of=None):
+    source_patient_id = source_patient_id or patient_id
     pos_off = np.asarray(f["scan_pos_off"])
     ign_off = np.asarray(f["scan_ignore_off"])
     label_ids = [int(x) for x in f["lesion_ids"]]
@@ -369,10 +438,12 @@ def _index_entry(patient_id, f, lesion_info, validation, patients_out):
         held.setdefault(str(int(l)), []).append(int(s))
     lesionwise = any(
         info["n_growth_scans"] >= LESIONWISE_MIN_GROWTH_SCANS
-        for l, info in lesion_info.items() if (patient_id, l) not in EXTRA_HELD_OUT
+        for l, info in lesion_info.items() if (source_patient_id, l) not in EXTRA_HELD_OUT
     )
     return {
         "patient_id": patient_id,
+        "source_patient_id": source_patient_id,   # differs from patient_id for evaluation copies
+        "copy_of_lesion": copy_of,                # evaluation lesion of a copy, else None
         "file": str(patients_out / f"{patient_id}.npz"),
         "protocol": str(f["protocol"]) if "protocol" in f else "lesion",  # files built before the option
         "first_date": str(f["first_date"]),
@@ -496,21 +567,35 @@ def main():
         for i, fut in enumerate(as_completed(futures), 1):
             p = futures[fut]
             try:
-                index[p] = fut.result()
+                index.update(fut.result())
             except Exception as e:  # keep going, report at the end
                 failed[p] = repr(e)
             if i % 25 == 0 or i == len(patients):
                 print(f"  {i}/{len(patients)} done ({len(failed)} failed)")
 
     index = dict(sorted(index.items()))
+    # embedding ids: patients as in patient_to_idx.json, evaluation copies get new ids after them
+    with open("experiments/05_data_visualizer/patient_to_idx.json") as file:
+        patient_to_idx = json.load(file)
+    next_id = max(patient_to_idx.values()) + 1
+    for pid, e in index.items():
+        if e["copy_of_lesion"] is None:
+            e["embedding_id"] = int(patient_to_idx[e["source_patient_id"]])
+        else:
+            e["embedding_id"] = next_id
+            next_id += 1
     (OUT / "index.json").write_text(json.dumps(index, indent=1))
 
-    val_found = {(p, l) for p, e in index.items() for l in e["validation_lesion_ids"] + e["hidden_lesion_ids"]}
+    val_found = {(e["source_patient_id"], l) for e in index.values() for l in e["validation_lesion_ids"] + e["hidden_lesion_ids"]}
     val_expected = {(p, l) for p, ls in validation.items() for l in ls}
+    copies = [e for e in index.values() if e["copy_of_lesion"] is not None]
     summary = {
-        "patients": len(index),
+        "patients": len(index) - len(copies),
+        "evaluation_copies": len(copies),
+        "evaluation_copies_in_lesionwise_training": sum(e["in_lesionwise_training"] for e in copies),
         "failed": failed,
-        "patients_in_lesionwise_training": sum(e["in_lesionwise_training"] for e in index.values()),
+        "patients_in_lesionwise_training": sum(e["in_lesionwise_training"] for e in index.values()
+                                               if e["copy_of_lesion"] is None),
         "scans": sum(e["n_scans"] for e in index.values()),
         "scans_without_positive_voxels": sum(e["empty_scans"] for e in index.values()),
         "training_lesions": sum(len(e["lesion_ids"]) for e in index.values()),
@@ -518,8 +603,12 @@ def main():
         "held_out_lesions_not_found": sorted(f"{p}_{l}" for p, l in val_expected - val_found),
         "protocol": args.protocol,
         "scans_dropped": sum(len(e["dropped_dates"]) for e in index.values()),
+        # an evaluation lesion counts as trained if it is labelled in the file its
+        # embedding comes from (its copy for lesion_copy_cutoff, else the patient)
         "validation_lesions_without_training_scans": sorted(
-            f"{p}_{l}" for p, e in index.items() for l in e["validation_lesions_without_training_scans"]),
+            f"{e['source_patient_id']}_{l}" for e in index.values()
+            for l in e["validation_lesions_without_training_scans"]
+            if not copies or e["copy_of_lesion"] == l),
         "max_border_iterations": MAX_BORDER_ITERATIONS,
         "validation_margin_iterations": VALIDATION_MARGIN_ITERATIONS,
     }
