@@ -323,7 +323,7 @@ def train(model, train_loader, valid_interpolation_loader, valid_extrapolation_l
                     plot_slices(model, loader.dataset, config, epoch, config.n_monitoring_samples_to_visualize)
                 if epoch != config.epochs:  # the final epoch is plotted at full size below
                     plot_time_evolutions(model, plotting_trajectories,
-                                         valid_extrapolation_loader.dataset, config, epoch)
+                                         valid_extrapolation_loader.dataset, config, epoch, final_side_length=True)
 
     mlflow.log_metrics(compute.metrics(), step=global_step)
     mlflow.pytorch.log_model(model, name=config.model_save_name, serialization_format="pickle")
@@ -332,9 +332,13 @@ def train(model, train_loader, valid_interpolation_loader, valid_extrapolation_l
     return losses
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Train the Point-LSTM.")
-    parser.add_argument("--config", default="configs/09_point_lstm/config.py")
+POINT_LSTM_SOURCES = ("train_point_lstm.py", "utils/model_point_lstm.py", "utils/dataloader_point_lstm.py")
+
+
+def main(default_config="configs/09_point_lstm/config.py", source_files=POINT_LSTM_SOURCES,
+         description="Train the Point-LSTM."):
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("--config", default=default_config)
     args = parser.parse_args()
     config = add_base_configurations(load_config(args.config))
     print(f"Using configuration from: {args.config}")
@@ -400,7 +404,7 @@ def main():
         mlflow.log_artifact(args.config)
         for extra in getattr(config, "extra_config_files", []):
             mlflow.log_artifact(extra)
-        for source in ("train_point_lstm.py", "utils/model_point_lstm.py", "utils/dataloader_point_lstm.py"):
+        for source in source_files:
             mlflow.log_artifact(source)
 
         with open(DatasetPaths().plotting_samples(), encoding="utf-8") as file:

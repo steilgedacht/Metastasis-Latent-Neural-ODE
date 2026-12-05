@@ -1,0 +1,57 @@
+{
+  "inr": {
+    "run_id": "adea3d5301684f30aed0345694012672",
+    "class": "LesionINR",
+    "num_lesions": 238,
+    "trainable_params": 3357953,
+    "per_submodule": {
+      "latent_vectors": 30464,
+      "latent_adapt": 34816,
+      "first_layer": 134144,
+      "layers": 3158016,
+      "final_layer": 513
+    }
+  },
+  "node": {
+    "run_id": "8463b078768946888fcfd0cf724de3bc",
+    "class": "NeuralODETranslationINR",
+    "num_lesions": 238,
+    "trainable_params": 4379015,
+    "per_submodule": {
+      "patient_embedding": 121856,
+      "initial_state_net": 525312,
+      "shape_ode_solver": 1314816,
+      "initial_translation_net": 1539,
+      "translation_ode_solver": 37507,
+      "decoder": 2377985
+    }
+  },
+  "plstm": {
+    "run_id": "0836f1856b284eb59ef2e1a125cb8fcb",
+    "class": "PointLSTM",
+    "num_lesions": 238,
+    "trainable_params": 3014146,
+    "per_submodule": {
+      "sdf_prior_gain": 1,
+      "encoder": 342272,
+      "lstm": 1074176,
+      "head": 202496,
+      "decoder": 1395201
+    }
+  },
+  "mamba": {
+    "run_id": "9a02b8fd59c5455287c7b1c3d369d8d1",
+    "class": "PointMamba",
+    "num_lesions": 238,
+    "trainable_params": 2888194,
+    "per_submodule": {
+      "sdf_prior_gain": 1,
+      "encoder": 342272,
+      "head": 202496,
+      "decoder": 1395201,
+      "mamba_in": 71168,
+      "mamba_layers": 876544,
+      "mamba_norm": 512
+    }
+  }
+}

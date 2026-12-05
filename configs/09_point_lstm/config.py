@@ -40,7 +40,7 @@ class Config:
 
     """ Training parameters """
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
-    epochs = 1000
+    epochs = 250
     lr = 4e-4
     weight_decay = 1e-6
     scheduler_eta_min = lr * 0.01

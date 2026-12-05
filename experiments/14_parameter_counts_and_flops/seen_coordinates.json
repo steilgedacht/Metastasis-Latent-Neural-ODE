@@ -1,0 +1,110 @@
+{
+  "inr": {
+    "steps": 20000,
+    "samples_seen": 952000,
+    "coords_seen": 1428000000,
+    "planned_steps": 20000,
+    "planned_samples_seen": 952000,
+    "planned_coords_seen": 1428000000,
+    "runs": [
+      {
+        "run_id": "adea3d5301684f30aed0345694012672",
+        "run_name": "INR + region prior (6 GB)",
+        "status": "FINISHED",
+        "epochs": 200,
+        "epochs_done": 200.0,
+        "batchsize": 48,
+        "steps": 20000,
+        "samples_per_epoch": 4760,
+        "coords_per_sample": 1500,
+        "samples_seen": 952000,
+        "coords_seen": 1428000000,
+        "planned_steps": 20000,
+        "planned_samples_seen": 952000,
+        "planned_coords_seen": 1428000000,
+        "warm_start_run_id": null
+      }
+    ]
+  },
+  "node": {
+    "steps": 59500,
+    "samples_seen": 476000,
+    "coords_seen": 4760000000,
+    "planned_steps": 59500,
+    "planned_samples_seen": 476000,
+    "planned_coords_seen": 4760000000,
+    "runs": [
+      {
+        "run_id": "8463b078768946888fcfd0cf724de3bc",
+        "run_name": "ODE more than 6",
+        "status": "FINISHED",
+        "epochs": 100,
+        "epochs_done": 100.0,
+        "batchsize": 8,
+        "steps": 59500,
+        "samples_per_epoch": 4760,
+        "coords_per_sample": 10000,
+        "samples_seen": 476000,
+        "coords_seen": 4760000000,
+        "planned_steps": 59500,
+        "planned_samples_seen": 476000,
+        "planned_coords_seen": 4760000000,
+        "warm_start_run_id": null
+      }
+    ]
+  },
+  "plstm": {
+    "steps": 22200,
+    "samples_seen": 710400,
+    "coords_seen": 2131200000,
+    "planned_steps": 22200,
+    "planned_samples_seen": 710400,
+    "planned_coords_seen": 2131200000,
+    "runs": [
+      {
+        "run_id": "0836f1856b284eb59ef2e1a125cb8fcb",
+        "run_name": "Point-LSTM + SDF prior",
+        "status": "FINISHED",
+        "epochs": 150,
+        "epochs_done": 150.0,
+        "batchsize": 32,
+        "steps": 22200,
+        "samples_per_epoch": 4736,
+        "coords_per_sample": 3000,
+        "samples_seen": 710400,
+        "coords_seen": 2131200000,
+        "planned_steps": 22200,
+        "planned_samples_seen": 710400,
+        "planned_coords_seen": 2131200000,
+        "warm_start_run_id": null
+      }
+    ]
+  },
+  "mamba": {
+    "steps": 51575,
+    "samples_seen": 1650400,
+    "coords_seen": 4951200000,
+    "planned_steps": 148000,
+    "planned_samples_seen": 4736000,
+    "planned_coords_seen": 14208000000,
+    "runs": [
+      {
+        "run_id": "9a02b8fd59c5455287c7b1c3d369d8d1",
+        "run_name": "Point-Mamba + SDF prior",
+        "status": "FAILED",
+        "epochs": 1000,
+        "epochs_done": 348.47972972972974,
+        "batchsize": 32,
+        "steps": 51575,
+        "samples_per_epoch": 4736,
+        "coords_per_sample": 3000,
+        "samples_seen": 1650400,
+        "coords_seen": 4951200000,
+        "planned_steps": 148000,
+        "planned_samples_seen": 4736000,
+        "planned_coords_seen": 14208000000,
+        "warm_start_run_id": null
+      }
+    ]
+  }
+}
