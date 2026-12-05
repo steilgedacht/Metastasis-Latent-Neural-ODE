@@ -56,12 +56,27 @@ class LesionDataset(Dataset):
         return np.int64((self.patient_to_idx[trj.patient_id] * 100) + trj.label_id)
 
     def prepare_data(self, random_time_point, trj):
-        (labels, time_point), affine = trj.load_labels_for_inr(selected_date=random_time_point, absolute_day_number=True, affine=True)
-        
-        pos_coords = np.argwhere(labels)
+        return self.sample_from_scan(self.load_scan(random_time_point, trj))
 
+    def load_scan(self, date, trj):
+        """Everything prepare_data needs from one scan that does not depend on
+        the random draws (the expensive part: file load and dilation). Callers
+        that sample the same scan many times can cache the result and pass it to
+        sample_from_scan; the samples are the same as with prepare_data."""
+        (labels, time_point), affine = trj.load_labels_for_inr(selected_date=date, absolute_day_number=True, affine=True)
         border_samples = binary_dilation(labels, iterations=self.dialation_iterations) - labels
-        border_samples_coords = np.argwhere(border_samples)
+        return {
+            "labels": labels,
+            "time_point": time_point,
+            "affine": affine,
+            "pos_coords": np.argwhere(labels),
+            "border_samples_coords": np.argwhere(border_samples),
+        }
+
+    def sample_from_scan(self, scan):
+        labels, time_point, affine = scan["labels"], scan["time_point"], scan["affine"]
+        pos_coords = scan["pos_coords"]
+        border_samples_coords = scan["border_samples_coords"]
 
         target_pos_samples = self.max_samples // self.proportion_pos_neg_samples
         target_sample_count = 2 * target_pos_samples

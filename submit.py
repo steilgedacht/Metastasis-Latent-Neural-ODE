@@ -32,6 +32,7 @@ TRAIN_SCRIPTS = {
     "01_dialation": "train_dilation.py",
     "02_tv_regulation": "train_inr.py",
     "06_neural_ode": "train_ode.py",
+    "07_mamba": "train_point_mamba.py",
     "09_point_lstm": "train_point_lstm.py",
 }
 
