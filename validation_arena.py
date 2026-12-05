@@ -1,4 +1,4 @@
-"""Compare saved MLflow INR, Neural ODE, and LSTM models with dilation baselines.
+"""Compare saved MLflow INR, Neural ODE, LSTM and Point-LSTM models with dilation baselines.
 
 The evaluator uses 500 points per axis by default (125 million points per
 held-out scan). Run it from the repository root, for example:
@@ -6,26 +6,39 @@ held-out scan). Run it from the repository root, for example:
     python validation_arena.py \
         --inr-run-id <RUN_ID> \
         --node-run-id <RUN_ID> \
-        --lstm-run-id <RUN_ID>
+        --lstm-run-id <RUN_ID> \
+        --plstm-run-id <RUN_ID>
 
-The uniform query cube is [-1, 1]^3 in the INR/Neural-ODE coordinate system.
-Ground-truth masks are sampled at the corresponding physical locations, and
+The uniform query cube is [-1, 1]^3 in the INR/Neural-ODE coordinate system,
+centred on the image volume, with 1 unit = 100 mm. Ground-truth masks are
+sampled at the corresponding physical locations (via the scan affine), and
 LSTM probabilities are interpolated from the model's native grid to those
 same locations. Results are written per held-out scan to CSV.
 
-Unless --skip-embedding-test is set, INR, Neural ODE, and LSTM models also fit
-one embedding on YG_WCONBI42RLEZ lesion 1 and report fitted-embedding Dice for
-every timepoint. The Point-LSTM needs no fitting: it predicts every scan of that
-lesion from the scans before it (the first scan has no history and is skipped).
+Unless --skip-embedding-test is set, every model is also tested on NEW lesions
+(protocol in utils/new_lesion_fit.py): YG_69FMUN9PHHKE_2 plus the 14 PROTEAS
+lesions whose growth phase has at least 4 scans (embedding_lesions.json of
+experiments/13_further_dataset/prepare_proteas.py; --embedding-yale-only drops
+them). Only the growth phase of each lesion is used. Two tasks (--embedding-tasks):
+
+    trajectory     fit quality: INR / NODE / LSTM fit an embedding on all
+                   growth scans and are scored on the same scans
+                   (metrics embedding_trajectory_*)
+    extrapolation  all growth scans but the last are fitted, the last one is
+                   predicted (metrics embedding_extrapolation_*)
+
+The Point-LSTM fits nothing: it only takes part in the extrapolation task and
+predicts the held-out scan from the support scans before it.
+
 Baselines: "last_scan" copies the last observed mask, and the global-rate and
-lesion-specific-rate dilation baselines dilate it; rates are computed only from
-non-validation scans. All baselines are also evaluated on the embedding
-trajectory.
+lesion-specific-rate dilation baselines dilate it ("*_first" variants grow
+from the first observed scan instead); rates are computed only from
+non-validation scans. All baselines are also evaluated on the new-lesion
+extrapolation task.
 
 Use --plot-contact-sheets to save contact sheets for up to five validation
-lesions and each model's fitted-embedding trajectory.
+lesions and each model's new-lesion predictions.
 """
-
 import argparse
 import ast
 import atexit
@@ -39,8 +52,10 @@ import random
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import zlib
+from collections import OrderedDict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -74,6 +89,7 @@ from utils.dataloader_point_lstm import (
 from utils.mri_dataloader import MRI_Dataloader
 from utils.paths import DatasetPaths
 from utils.new_lesion_fit import (
+    EMBEDDING_MIN_LR,
     EMBEDDING_TASKS,
     NEW_LESION,
     PROTOCOL as NEW_LESION_PROTOCOL,
@@ -83,6 +99,7 @@ from utils.new_lesion_fit import (
     support_box,
     task_cases,
     training_lesion_ids,
+    learning_rate_exhausted,
     uniform_coefficients,
 )
 
@@ -650,6 +667,9 @@ def _embedding_cache_path(
             "batch_size": args.embedding_batch_size,
             "samples_per_epoch": args.embedding_samples_per_epoch,
             "seed": args.embedding_seed,
+            # only in the key when set, so --embedding-min-lr 0 reuses the
+            # embeddings cached before the early stop existed
+            **({"min_lr": args.embedding_min_lr} if args.embedding_min_lr > 0 else {}),
             "trajectory": lesion_id,
             "trajectory_dates": trajectory_dates,
             "protocol": NEW_LESION_PROTOCOL,
@@ -1339,6 +1359,47 @@ def _embedding_override(model: torch.nn.Module, embedding: torch.Tensor):
     return module.register_forward_hook(replace_embedding)
 
 
+# Support scans of the embedding fits, loaded once instead of every epoch
+# (file load + dilation took ~0.5 s per sample, i.e. ~10 s per epoch). Small
+# LRU cache shared by the parallel fit threads; ~10 MB per scan.
+_SUPPORT_SCAN_CACHE: "OrderedDict[tuple, dict[str, Any]]" = OrderedDict()
+_SUPPORT_SCAN_CACHE_SIZE = 32
+_SUPPORT_SCAN_LOCK = threading.Lock()
+_SUPPORT_DATASETS: dict[tuple, LesionDataset] = {}
+
+
+def _support_dataset(loaded: LoadedModel) -> LesionDataset:
+    key = (
+        int(_literal_param(loaded.params, "dialation_iterations", 1)),
+        int(_literal_param(loaded.params, "background_samples", 3000)),
+        bool(_literal_param(loaded.params, "oversample_positive_samples", False)),
+    )
+    with _SUPPORT_SCAN_LOCK:
+        if key not in _SUPPORT_DATASETS:
+            _SUPPORT_DATASETS[key] = LesionDataset(
+                [],
+                device="cpu",
+                dialation_iterations=key[0],
+                background_samples=key[1],
+                oversample_positive_samples=key[2],
+            )
+        return _SUPPORT_DATASETS[key]
+
+
+def _support_scan(dataset: LesionDataset, trajectory: Any, date: str) -> dict[str, Any]:
+    key = (trajectory.path, trajectory.label_id, date, dataset.dialation_iterations)
+    with _SUPPORT_SCAN_LOCK:
+        if key in _SUPPORT_SCAN_CACHE:
+            _SUPPORT_SCAN_CACHE.move_to_end(key)
+            return _SUPPORT_SCAN_CACHE[key]
+    scan = dataset.load_scan(date, trajectory)  # outside the lock: threads load in parallel
+    with _SUPPORT_SCAN_LOCK:
+        _SUPPORT_SCAN_CACHE[key] = scan
+        while len(_SUPPORT_SCAN_CACHE) > _SUPPORT_SCAN_CACHE_SIZE:
+            _SUPPORT_SCAN_CACHE.popitem(last=False)
+    return scan
+
+
 def _prepare_continuous_support(
     loaded: LoadedModel,
     case: EvaluationCase,
@@ -1347,24 +1408,15 @@ def _prepare_continuous_support(
     if not case.history_dates:
         raise ValueError(f"No adaptation scans available for {case.lesion_id}.")
     # Keep adaptation patient-specific: every support sample comes from this
-    # case's trajectory, never from another validation patient.
-    dataset = LesionDataset(
-        [case.trajectory] * samples_per_epoch,
-        device="cpu",
-        dialation_iterations=int(
-            _literal_param(loaded.params, "dialation_iterations", 1)
-        ),
-        background_samples=int(
-            _literal_param(loaded.params, "background_samples", 3000)
-        ),
-        oversample_positive_samples=bool(
-            _literal_param(loaded.params, "oversample_positive_samples", False)
-        ),
-    )
+    # case's trajectory, never from another validation patient. Same random
+    # draws as LesionDataset.prepare_data, only the scans are cached.
+    dataset = _support_dataset(loaded)
     samples = []
     for _ in range(samples_per_epoch):
         date = random.choice(case.history_dates)
-        coords, labels = dataset.prepare_data(date, case.trajectory)
+        coords, labels = dataset.sample_from_scan(
+            _support_scan(dataset, case.trajectory, date)
+        )
         samples.append(
             (
                 torch.as_tensor(coords, dtype=torch.float32),
@@ -1411,6 +1463,7 @@ def _fit_embedding(
     device: torch.device,
     continuous_patient_idx: int = 0,
     basis_row_indices: torch.Tensor | None = None,
+    min_learning_rate: float = EMBEDDING_MIN_LR,
 ) -> torch.Tensor:
     if epochs < 1:
         raise ValueError("--embedding-epochs must be positive.")
@@ -1535,6 +1588,8 @@ def _fit_embedding(
                                 coefficients.copy_(
                                     _project_onto_simplex(coefficients)
                                 )
+                if learning_rate_exhausted(optimizer, min_learning_rate):
+                    break  # settled: the scheduler has run the lr down
         finally:
             embedding_hook.remove()
 
@@ -1651,6 +1706,15 @@ def _parse_args() -> argparse.Namespace:
         type=int,
         default=30,
         help="Linear-combination phase epochs (default: 30).",
+    )
+    parser.add_argument(
+        "--embedding-min-lr",
+        type=float,
+        default=EMBEDDING_MIN_LR,
+        help=(
+            "Each fit phase stops once its learning rate is below this "
+            "(default: %(default)s; 0 = always run all epochs)."
+        ),
     )
     parser.add_argument(
         "--embedding-lr",
@@ -1926,6 +1990,7 @@ def main() -> None:
                     args.embedding_samples_per_epoch
                 ),
                 "embedding_seed": str(args.embedding_seed),
+                "embedding_min_lr": str(args.embedding_min_lr),
                 "embedding_tasks": ",".join(
                     f"{split}(fit quality, all scans)" if EMBEDDING_TASKS[split] == 0
                     else f"{split}(last {EMBEDDING_TASKS[split]} held out)"
@@ -2027,6 +2092,7 @@ def main() -> None:
                     args.embedding_lr, args.embedding_batch_size,
                     args.embedding_samples_per_epoch, device,
                     continuous_patient_idx=idx, basis_row_indices=basis,
+                    min_learning_rate=args.embedding_min_lr,
                 )
 
             return _load_or_fit_embedding(

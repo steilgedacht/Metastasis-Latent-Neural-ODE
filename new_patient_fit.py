@@ -52,7 +52,7 @@ from utils.dataloader import LesionDataset, Plotting_LesionDataset
 from utils.grid_validation import evaluator_from_config
 from utils.loss_bce_dice import Loss_BCE_Dice
 from utils.new_lesion_fit import (
-    EMBEDDING_TASKS, PROTOCOL, basis_rows, lesion_index, new_lesions, support_box,
+    EMBEDDING_MIN_LR, EMBEDDING_TASKS, PROTOCOL, learning_rate_exhausted, basis_rows, lesion_index, new_lesions, support_box,
     task_cases, training_lesion_ids, uniform_coefficients,
 )
 from utils.train_plotting import plot_contanct_sheet, plot_lesion_time_evolution
@@ -109,7 +109,7 @@ def _project_onto_simplex(values):
 # Embedding fit
 # ---------------------------------------------------------------------------
 def fit_embedding(model, train_loader, basis_embeddings, lesion_idx, epochs, combination_epochs, lr, device,
-                  log_steps=True):
+                  log_steps=True, min_lr=EMBEDDING_MIN_LR):
     """Two-phase embedding fit; returns the fitted vector. Model weights stay frozen."""
     if epochs < 0 or combination_epochs < 0:
         raise ValueError("epochs and combination_epochs must be non-negative")
@@ -164,6 +164,9 @@ def fit_embedding(model, train_loader, basis_embeddings, lesion_idx, epochs, com
                 if (phase_epoch + 1) % 10 == 0:
                     print(f"{phase_name} epoch {phase_epoch + 1}/{phase_epochs}, "
                           f"loss {total_loss / max(len(train_loader), 1):.4f}")
+                if learning_rate_exhausted(optimizer, min_lr):
+                    print(f"{phase_name}: lr below {min_lr:.0e}, stopped after epoch {phase_epoch + 1}")
+                    break
         finally:
             hook.remove()
 
@@ -239,7 +242,8 @@ def fit_and_evaluate(model, config, args, device, training_ids, split, lesion_id
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     embedding = fit_embedding(model, train_loader, basis, lesion_idx, args.epochs,
-                              args.combination_epochs, args.lr, device, log_steps=log_steps)
+                              args.combination_epochs, args.lr, device, log_steps=log_steps,
+                              min_lr=args.min_lr)
     saved_row = model.patient_embedding.weight[lesion_idx].detach().clone()
     with torch.no_grad():
         model.patient_embedding.weight[lesion_idx].copy_(embedding)
@@ -288,6 +292,8 @@ def main():
     parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--combination-epochs", type=int, default=30)
     parser.add_argument("--lr", type=float, default=1.0)
+    parser.add_argument("--min-lr", type=float, default=EMBEDDING_MIN_LR,
+                        help="each fit phase stops once its lr is below this (0 = run all epochs)")
     parser.add_argument("--batch-size", type=int, default=5)
     parser.add_argument("--samples-per-epoch", type=int, default=20)
     parser.add_argument("--seed", type=int, default=42)
@@ -323,7 +329,7 @@ def main():
         mlflow.log_params({
             "model_run_id": args.run_id, "protocol": PROTOCOL, "tasks": ",".join(args.tasks),
             "cases": len(cases), "lesions": len({c[2] for c in cases}), "epochs": args.epochs,
-            "combination_epochs": args.combination_epochs, "lr": args.lr,
+            "combination_epochs": args.combination_epochs, "lr": args.lr, "min_lr": args.min_lr,
             "batch_size": args.batch_size, "samples_per_epoch": args.samples_per_epoch, "seed": args.seed,
         })
         results = []

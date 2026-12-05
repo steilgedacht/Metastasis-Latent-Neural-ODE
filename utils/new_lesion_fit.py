@@ -5,8 +5,10 @@ Used by new_patient_fit.py and validation_arena.py so both run the same tests:
     * Lesions: NEW_LESION (YG_69FMUN9PHHKE_2; MRI_Dataloader skips it when
       caching training lesions and its patient has no other trained lesion)
       plus the PROTEAS lesions prepared by
-      experiments/13_further_dataset/prepare_proteas.py. Only the growth phase
-      of each lesion is used (Lesion_Trajectory.allowed_dates).
+      experiments/13_further_dataset/prepare_proteas.py whose growth phase has
+      at least MIN_GROWTH_SCANS (4) scans, as listed in its
+      embedding_lesions.json (14 lesions). Only the growth phase of each lesion
+      is used (Lesion_Trajectory.allowed_dates).
     * Tasks (EMBEDDING_TASKS, keyed by the split name used in the results):
         "trajectory"    -> metric eval "embedding_trajectory": fit quality. The
                            embedding is fitted on ALL scans of the lesion and
@@ -21,11 +23,14 @@ Used by new_patient_fit.py and validation_arena.py so both run the same tests:
       trained (the NODE table has ~133k rows, 238 of them trained), never the
       lesion's own row, starting from their mean.
     * Region prior: the box comes from the support scans only.
+    * Early stop: each fit phase ends once ReduceLROnPlateau has lowered its
+      learning rate below EMBEDDING_MIN_LR (checked after every epoch). The
+      fits had settled long before (Dice constant from lr ~1e-5 on, the last
+      ~40 of 100 epochs changed nothing).
     * Mode: fitted in train mode (as the model was trained, e.g. no region prior
       if region_prior_in_training=False), evaluated in eval mode.
 """
 
-import csv
 import json
 from pathlib import Path
 
@@ -42,7 +47,16 @@ PROTOCOL = ("new-lesion-v3: trajectory = fit on all scans and score them, extrap
 # split name in the results -> number of held-out (last) scans; 0 = fit quality
 # (fit on every scan, score the same scans)
 EMBEDDING_TASKS = {"trajectory": 0, "extrapolation": 1}
-PROTEAS_TRAJECTORIES = Path("data/further_datasets/PROTEAS_processed/trajectories.csv")
+# A fit phase stops once its learning rate is below this (0 = run all epochs).
+EMBEDDING_MIN_LR = 1e-5
+
+
+def learning_rate_exhausted(optimizer, min_lr=EMBEDDING_MIN_LR):
+    """True once the scheduler has lowered the learning rate below min_lr."""
+    return min_lr > 0 and optimizer.param_groups[0]["lr"] < min_lr
+# PROTEAS lesions with >= MIN_GROWTH_SCANS growth-phase scans (written by prepare_proteas.py)
+PROTEAS_EMBEDDING_LESIONS = Path("data/further_datasets/PROTEAS_processed/embedding_lesions.json")
+MIN_GROWTH_SCANS = 4
 PROTEAS_PREDICTIONS = Path("data/further_datasets/PROTEAS_processed/predictions")
 # Embedding row / region-prior box used for lesions outside the Yale id space.
 # Id 0 (patient 0, label 0) is never a real lesion; the fitted embedding
@@ -101,16 +115,21 @@ def new_lesions(include_proteas=True):
         raise FileNotFoundError(f"Could not load {NEW_LESION[0]}_{NEW_LESION[1]}.")
     lesions.append((lesion_name(yale), yale))
     if include_proteas:
-        if not PROTEAS_TRAJECTORIES.is_file():
+        if not PROTEAS_EMBEDDING_LESIONS.is_file():
             raise FileNotFoundError(
-                f"{PROTEAS_TRAJECTORIES} missing; run experiments/13_further_dataset/prepare_proteas.py"
+                f"{PROTEAS_EMBEDDING_LESIONS} missing; run experiments/13_further_dataset/prepare_proteas.py"
             )
-        with PROTEAS_TRAJECTORIES.open(encoding="utf-8") as f:
-            rows = sorted(csv.DictReader(f), key=lambda r: (r["patient_id"], int(r["label_id"])))
-        for row in rows:
+        rows = json.loads(PROTEAS_EMBEDDING_LESIONS.read_text(encoding="utf-8"))
+        for row in sorted(rows, key=lambda r: (r["patient_id"], int(r["label_id"]))):
             trajectory = Lesion_Trajectory(load_from_trajectory_path=str(
                 PROTEAS_PREDICTIONS / row["patient_id"] / f"lesion_trajectories_{row['label_id']}.npz"
             ))
+            dates = lesion_dates(trajectory)
+            if dates != [str(d) for d in row["growth_dates"]] or len(dates) < MIN_GROWTH_SCANS:
+                raise ValueError(
+                    f"{lesion_name(trajectory)}: growth phase {dates} does not match "
+                    f"{PROTEAS_EMBEDDING_LESIONS} ({row['growth_dates']}); rerun prepare_proteas.py"
+                )
             lesions.append((lesion_name(trajectory), trajectory))
     return lesions
 
