@@ -1,4 +1,4 @@
-"""Compare saved MLflow INR, Neural ODE, LSTM and Point-LSTM models with dilation baselines.
+"""Compare saved MLflow INR, Neural ODE, LSTM, Point-LSTM and Point-Mamba models with dilation baselines.
 
 The evaluator uses 500 points per axis by default (125 million points per
 held-out scan). Run it from the repository root, for example:
@@ -7,13 +7,20 @@ held-out scan). Run it from the repository root, for example:
         --inr-run-id <RUN_ID> \
         --node-run-id <RUN_ID> \
         --lstm-run-id <RUN_ID> \
-        --plstm-run-id <RUN_ID>
+        --plstm-run-id <RUN_ID> \
+        --pmamba-run-id <RUN_ID>
 
 The uniform query cube is [-1, 1]^3 in the INR/Neural-ODE coordinate system,
 centred on the image volume, with 1 unit = 100 mm. Ground-truth masks are
 sampled at the corresponding physical locations (via the scan affine), and
 LSTM probabilities are interpolated from the model's native grid to those
 same locations. Results are written per held-out scan to CSV.
+
+Only the embedding tests, on a saved lesion list, with the Point-Mamba:
+
+    python validation_arena.py --node-run-id <RUN_ID> --pmamba-run-id <RUN_ID> \
+        --embedding-only \
+        --embedding-lesion-list experiments/03_new_patient_fit/yale_15_big_growing_lesions.json
 
 Unless --skip-embedding-test is set, every model is also tested on NEW lesions
 (protocol in utils/new_lesion_fit.py): YG_69FMUN9PHHKE_2 plus the 14 PROTEAS
@@ -22,19 +29,45 @@ experiments/13_further_dataset/prepare_proteas.py; --embedding-yale-only drops
 them). Only the growth phase of each lesion is used. Two tasks (--embedding-tasks):
 
     trajectory     fit quality: INR / NODE / LSTM fit an embedding on all
-                   growth scans and are scored on the same scans
-                   (metrics embedding_trajectory_*)
+                   growth scans and are scored on the same scans; the
+                   Point-LSTM / Point-Mamba and the baselines (nothing to
+                   fit) predict every growth scan but the first from the
+                   scans before it (metrics embedding_trajectory_*)
     extrapolation  all growth scans but the last are fitted, the last one is
-                   predicted (metrics embedding_extrapolation_*)
+                   predicted (metrics embedding_extrapolation_*). With
+                   --long-horizon-prediction the second-to-last scan is left
+                   out as well: all scans but the last two are fitted and only
+                   the last one is predicted (e.g. 5 scans: fit 3, skip the
+                   4th, score the 5th); cached separately.
 
-The Point-LSTM fits nothing: it only takes part in the extrapolation task and
-predicts the held-out scan from the support scans before it.
+--embedding-lesion-list replaces these lesions by a saved list (e.g.
+experiments/03_new_patient_fit/yale_15_big_growing_lesions.json), and
+--embedding-only skips the validation scans.
+
+INR / NODE embedding fit (--embedding-fit improved, the default; found with
+node_embedding_convergence_improvement.py): the convex-combination phase on
+the sampled support points, then the direct phase on EVERY voxel of a crop
+around the support masks (+ 20 mm; BCE + soft Dice without pos_weight, lr
+scheduler per epoch), ending on its epoch with the best support Dice. The
+sampled target alone makes the fit over-predict, most of all for small
+lesions. Then the decision threshold is calibrated on the support crops, and
+of the candidates main fit / its first phase / the arena fit the one with the
+best support Dice is scored (embedding_fits.csv: choice, thresholds, support
+Dice). Held-out scans are never used. --embedding-fit arena = the original
+fit at threshold 0.5; the LSTM always uses it.
+
+The Point-LSTM and the Point-Mamba (utils/model_point_mamba.py: the Point-LSTM
+with a Mamba core, same interface) fit nothing: they predict each scored scan
+from the observed scans before it (extrapolation: the held-out scan from all
+support scans; trajectory: scans 2..n, each from its predecessors). Both go
+through the same code path (POINT_FAMILIES).
 
 Baselines: "last_scan" copies the last observed mask, and the global-rate and
-lesion-specific-rate dilation baselines dilate it ("*_first" variants grow
-from the first observed scan instead); rates are computed only from
-non-validation scans. All baselines are also evaluated on the new-lesion
-extrapolation task.
+lesion-specific-rate dilation baselines dilate it; rates are computed only from
+non-validation scans. All baselines are also evaluated on both
+new-lesion tasks, with the same histories as the Point-LSTM: copy the last
+observed scan, or dilate it with the global rate or with the lesion's rate
+from its first and last observed scan (0 with only one observed scan).
 
 Use --plot-contact-sheets to save contact sheets for up to five validation
 lesions and each model's new-lesion predictions.
@@ -53,9 +86,10 @@ import shutil
 import sys
 import tempfile
 import threading
-import time
 import zlib
-from collections import OrderedDict
+import dataclasses
+import datetime
+from collections import Counter, OrderedDict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -63,7 +97,9 @@ from pathlib import Path
 from typing import Any
 
 import mlflow
+import mlflow.artifacts
 import mlflow.pytorch
+from tqdm import tqdm
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -80,6 +116,7 @@ from utils.model_last_scan import calculate_lesion_growth_rate_mm, dilate_mm
 from utils import model_neural_ode
 from utils import model_neural_ode_translation
 from utils.model_point_lstm import PointLSTM
+from utils.model_point_mamba import PointMamba
 from utils.dataloader_point_lstm import (
     ScanCache,
     batch_to_device,
@@ -88,9 +125,12 @@ from utils.dataloader_point_lstm import (
 )
 from utils.mri_dataloader import MRI_Dataloader
 from utils.paths import DatasetPaths
+from utils.embedding_fit_dense import DenseSupport, calibrate_threshold, weighted_bce_dice
 from utils.new_lesion_fit import (
     EMBEDDING_MIN_LR,
     EMBEDDING_TASKS,
+    global_lesion_id,
+    load_lesion_list,
     NEW_LESION,
     PROTOCOL as NEW_LESION_PROTOCOL,
     basis_rows,
@@ -112,26 +152,32 @@ MODEL_CLASSES = {
     ),
     "lstm": (LesionLSTM, LesionLatentLSTM),
     "plstm": (PointLSTM,),
+    "pmamba": (PointMamba,),
 }
-EMBEDDING_SUPPORTED_FAMILIES = {"inr", "node", "lstm", "plstm"}
+# Observation-conditioned point models (Point-LSTM and its Mamba variant):
+# same interface, so the same inference, embedding-test and plotting code.
+POINT_FAMILIES = ("plstm", "pmamba")
+EMBEDDING_SUPPORTED_FAMILIES = {"inr", "node", "lstm", *POINT_FAMILIES}
 # "last_scan" = dilation with rate 0, i.e. the last observed mask unchanged.
-# "*_first" = the same dilation, but grown from the first observed scan instead of the last.
 BASELINE_NAMES = (
     "last_scan",
     "dilation_global",
     "dilation_lesion_specific",
-    "dilation_global_first",
-    "dilation_lesion_specific_first",
 )
 # New-lesion embedding tests, same protocol as new_patient_fit.py
 # (utils/new_lesion_fit.py): YG_69FMUN9PHHKE_2 + PROTEAS lesions.
 #   "trajectory"    -> embedding_trajectory_*: fit quality, the embedding is
 #                      fitted on all scans and scored on the same scans
-#                      (INR / NODE / LSTM only; nothing to fit for the
-#                      Point-LSTM and the baselines)
+#                      (INR / NODE / LSTM); the Point-LSTM / Point-Mamba
+#                      and the baselines predict scans 2..n, each from the
+#                      scans before it
 #   "extrapolation" -> embedding_extrapolation_*: fitted on all scans but the
 #                      last, the last one is predicted (all models + baselines)
 EMBEDDING_TRAJECTORY = NEW_LESION
+# Families fitted with --embedding-fit improved (dense crop target, threshold
+# calibration, candidate selection; see utils/embedding_fit_dense.py). The LSTM
+# keeps the arena fit (it fits whole grids, not points).
+IMPROVED_FIT_FAMILIES = ("inr", "node")
 VALIDATION_CACHE_DIR = (
     Path(__file__).resolve().parent / "cache" / "validation_arena"
 )
@@ -140,40 +186,27 @@ CACHE_VERSION = 2
 DILATION_CACHE_KEY = "dilation-mm-v1"
 
 
-def _print_progress(iterable, description, unit, interval_seconds=30.0):
-    try:
-        total = len(iterable)
-    except TypeError:
-        total = None
+# Inner loops (grid chunks, fit epochs) get bars that vanish when done; the
+# outer loops (targets, cases, fits) keep theirs as a record in the log.
+_TRANSIENT_UNITS = ("chunks", "epochs")
 
-    start_time = time.monotonic()
-    next_report = start_time + interval_seconds
-    completed = 0
-    print(f"{description}: started", file=sys.stderr, flush=True)
-    for item in iterable:
-        yield item
-        completed += 1
-        now = time.monotonic()
-        if now >= next_report:
-            status = f"{completed}/{total}" if total is not None else str(completed)
-            if total:
-                status += f" ({completed / total:.0%})"
-            elapsed_minutes = (now - start_time) / 60.0
-            print(
-                f"{description}: {status} {unit}, "
-                f"{elapsed_minutes:.1f} min elapsed",
-                file=sys.stderr,
-                flush=True,
-            )
-            next_report = now + interval_seconds
 
-    elapsed_minutes = (time.monotonic() - start_time) / 60.0
-    status = f"{completed}/{total}" if total is not None else str(completed)
-    print(
-        f"{description}: complete ({status} {unit}, {elapsed_minutes:.1f} min)",
+def _print_progress(iterable, description, unit, **_unused):
+    """tqdm bar over ``iterable``; nested bars stack below their parent."""
+    return tqdm(
+        iterable,
+        desc=description,
+        unit=f" {unit}",
+        leave=unit not in _TRANSIENT_UNITS,
+        dynamic_ncols=True,
+        mininterval=1.0,
         file=sys.stderr,
-        flush=True,
     )
+
+
+def print(*args, sep=" ", end="\n", file=None, flush=False):  # noqa: A001
+    """Module-wide print that does not break the tqdm bars."""
+    tqdm.write(sep.join(str(arg) for arg in args), file=file, end=end)
 
 
 @dataclass(frozen=True)
@@ -267,7 +300,18 @@ def _load_model(
         model_path = candidates[0]
 
     model_uri = f"runs:/{run_id}/{model_path}" if model_path else f"runs:/{run_id}"
-    model = _load_validation_model(model_uri, device)
+    # Loading a runs:/ URI directly leaves a full copy of the model in the temp
+    # folder on every call (~280 MB for a NODE); download into a folder that is
+    # removed after loading.
+    with tempfile.TemporaryDirectory() as download_dir:
+        local_path = mlflow.artifacts.download_artifacts(
+            artifact_uri=model_uri, dst_path=download_dir
+        )
+        model = _load_validation_model(local_path, device)
+    if family == "plstm" and isinstance(model, PointMamba):
+        raise TypeError(
+            f"Run {run_id} is a Point-Mamba (a PointLSTM subclass); pass it as --pmamba-run-id."
+        )
     if not isinstance(model, MODEL_CLASSES[family]):
         expected = ", ".join(cls.__name__ for cls in MODEL_CLASSES[family])
         raise TypeError(
@@ -391,6 +435,39 @@ def _make_cases(
     return cases
 
 
+def _horizon_days(case: EvaluationCase) -> int:
+    """Days from the lesion's last training scan to the target scan."""
+    return (
+        datetime.date.fromisoformat(case.target_date)
+        - datetime.date.fromisoformat(case.history_dates[-1])
+    ).days
+
+
+def _drop_long_horizons(cases: list[EvaluationCase], max_days: float) -> list[EvaluationCase]:
+    """Cases without extrapolation targets more than ``max_days`` after their
+    lesion's last training scan.
+
+    A lesion's extrapolation weight is its number of targets, so every kept
+    extrapolation case gets the count its lesion has left, as if the skipped
+    targets were not part of the validation set. Interpolation cases are kept.
+    """
+    kept = []
+    for case in cases:
+        if case.split == "extrapolation" and _horizon_days(case) > max_days:
+            print(
+                f"Excluded {case.lesion_id} {case.target_date}: "
+                f"{_horizon_days(case)} days after the last training scan."
+            )
+        else:
+            kept.append(case)
+    remaining = Counter(case.lesion_id for case in kept if case.split == "extrapolation")
+    return [
+        dataclasses.replace(case, extrapolation_timepoints=remaining[case.lesion_id])
+        if case.split == "extrapolation" else case
+        for case in kept
+    ]
+
+
 def _dilation_growth_rates(
     trajectories: dict[str, Any],
     validation_samples: dict[str, dict[str, Any]],
@@ -440,18 +517,12 @@ def _training_dates_for_rate(
     return training_dates
 
 
-def _baseline_anchor(model_name: str) -> str:
-    """Which observed scan a baseline grows from: "first" or "last"."""
-    return "first" if model_name.endswith("_first") else "last"
-
-
 def _baseline_growth_rate(
     model_name: str, global_rate: float, lesion_rate: float
 ) -> float:
-    base_name = model_name.removesuffix("_first")
-    if base_name == "last_scan":
+    if model_name == "last_scan":
         return 0.0
-    if base_name == "dilation_global":
+    if model_name == "dilation_global":
         return global_rate
     return lesion_rate
 
@@ -547,10 +618,13 @@ def _prediction_cache_path(
     device: torch.device,
     growth_rate: float | None = None,
     inference_key: str | None = None,
+    long_horizon: bool = False,
 ) -> Path:
     cache_key = json.dumps(
         {
             "version": CACHE_VERSION,
+            # only in the key when set, so the regular caches stay valid
+            **({"long_horizon_prediction": True} if long_horizon else {}),
             "run_id": run_id,
             "model": model_name,
             "lesion_id": case.lesion_id,
@@ -649,16 +723,35 @@ def _cached_case_sums(
     return sums
 
 
+def _embedding_fit_loss_key() -> dict[str, Any]:
+    """The fitting loss of _fit_embedding, for the embedding cache keys.
+
+    "v2" is Loss_BCE_Dice matching utils/loss_node.py (Dice weighted by the
+    pos_weight). Embeddings cached before the loss was in the key were fitted
+    with the per-batch pos_weight and an unweighted Dice, and are not reused.
+    """
+    criterion = Loss_BCE_Dice()
+    return {
+        "name": "Loss_BCE_Dice-v2",
+        "dynamic_pos_weight": criterion.use_dynamic_pos_weight,
+        "pos_weight": criterion.pos_weight,
+        "max_pos_weight": criterion.max_pos_weight,
+    }
+
+
 def _embedding_cache_path(
     loaded: LoadedModel,
     args: argparse.Namespace,
     lesion_id: str,
     trajectory_dates: list[str],
     device: torch.device,
+    long_horizon: bool = False,
 ) -> Path:
     cache_key = json.dumps(
         {
             "version": CACHE_VERSION,
+            # only in the key when set, so the regular caches stay valid
+            **({"long_horizon_prediction": True} if long_horizon else {}),
             "run_id": loaded.run_id,
             "model": loaded.family,
             "epochs": args.embedding_epochs,
@@ -674,6 +767,7 @@ def _embedding_cache_path(
             "trajectory_dates": trajectory_dates,
             "protocol": NEW_LESION_PROTOCOL,
             "device": str(device),
+            "loss": _embedding_fit_loss_key(),
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -713,6 +807,67 @@ def _load_or_fit_embedding(
     return fitted_embedding
 
 
+def _improved_embedding_cache_path(
+    loaded: LoadedModel,
+    args: argparse.Namespace,
+    lesion_id: str,
+    trajectory_dates: list[str],
+    device: torch.device,
+    long_horizon: bool = False,
+) -> Path:
+    """Cache of the --embedding-fit improved result (chosen embedding + threshold)."""
+    cache_key = json.dumps(
+        {
+            "version": CACHE_VERSION,
+            "fit": "improved-v1",
+            "arena_fit": _embedding_cache_path(
+                loaded, args, lesion_id, trajectory_dates, device, long_horizon
+            ).stem,
+            "improved_epochs": args.embedding_improved_epochs,
+            "dense_margin_mm": args.embedding_dense_margin_mm,
+            "dense_bce_weight": args.embedding_dense_bce_weight,
+            "dense_negatives": args.embedding_dense_negatives,
+            "scheduler_patience": args.embedding_scheduler_patience,
+            "threshold_calibration": not args.no_embedding_threshold_calibration,
+            "safety_net": not args.no_embedding_safety_net,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    digest = hashlib.sha256(cache_key.encode("utf-8")).hexdigest()
+    return VALIDATION_CACHE_DIR / _cache_run_component(loaded.run_id) / f"embedding-improved-{digest}.npz"
+
+
+def _load_improved_embedding(
+    path: Path, device: torch.device
+) -> tuple[torch.Tensor, float, dict[str, Any]] | None:
+    if not path.is_file():
+        return None
+    with np.load(path, allow_pickle=False) as data:
+        embedding = data["embedding"]
+        details = json.loads(str(data["details"]))
+    if embedding.ndim != 1 or not np.isfinite(embedding).all():
+        raise ValueError(f"Cached embedding at {path} is invalid.")
+    return torch.from_numpy(embedding).to(device), float(details["threshold"]), details
+
+
+def _save_improved_embedding(path: Path, embedding: torch.Tensor, details: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="wb", dir=path.parent, suffix=".npz", delete=False) as file:
+            temporary_path = Path(file.name)
+            np.savez(
+                file,
+                embedding=embedding.detach().to(device="cpu", dtype=torch.float32).numpy(),
+                details=np.asarray(json.dumps(details)),
+            )
+        os.replace(temporary_path, path)
+    finally:
+        if temporary_path is not None and temporary_path.exists():
+            temporary_path.unlink()
+
+
 def _embedding_fingerprint(embedding: torch.Tensor) -> str:
     embedding_array = (
         embedding.detach().to(device="cpu", dtype=torch.float32).contiguous().numpy()
@@ -732,6 +887,22 @@ def _embedding_case(info: dict[str, Any], target_date: str) -> EvaluationCase:
         # the extrapolation average weights lesions by their held-out count
         len(info["heldout_dates"]) if info["split"] == "extrapolation" else None,
     )
+
+
+def _embedding_target_cases(info: dict[str, Any]) -> list[EvaluationCase]:
+    """Scored scans of a new-lesion task for the models that fit NOTHING
+    (Point-LSTM / Point-Mamba, baselines): each scan is predicted from the
+    observed scans before it. Extrapolation: the held-out scans from all
+    support scans (as _embedding_case). Trajectory: every growth scan but the
+    first, each from the scans before it (the first has no history)."""
+    if info["heldout_scans"] > 0:
+        return [_embedding_case(info, date) for date in info["heldout_dates"]]
+    support = list(info["support"])
+    return [
+        EvaluationCase(info["lesion_id"], info["trajectory"], info["split"], date, None,
+                       tuple(support[:position]), None)
+        for position, date in enumerate(support) if position > 0
+    ]
 
 
 def _summary_metrics(rows: list[dict[str, Any]], model_name: str) -> dict[str, float]:
@@ -825,6 +996,7 @@ def _infer_continuous_model(
     chunk_size: int,
     device: torch.device,
     embedding_override: torch.Tensor | None = None,
+    threshold: float = 0.5,
 ) -> tuple[np.ndarray, np.ndarray]:
     count = resolution**3
     predictions = np.empty(count, dtype=bool)
@@ -850,7 +1022,7 @@ def _infer_continuous_model(
                 coords_tensor = torch.from_numpy(coords).unsqueeze(0).to(device)
                 logits = loaded.model(coords_tensor, patient_tensor).reshape(-1)
                 probabilities = torch.sigmoid(logits).cpu().numpy()
-                predictions[start:end] = probabilities >= 0.5
+                predictions[start:end] = probabilities >= threshold
                 target_mask[start:end] = chunk_targets
     finally:
         if hook is not None:
@@ -864,8 +1036,8 @@ def _infer_dilation_baseline(
     growth_rate: float,
     resolution: int,
     chunk_size: int,
-    anchor: str = "last",
 ) -> tuple[np.ndarray, np.ndarray]:
+    """Last observed mask of ``case``, dilated by growth_rate * elapsed days."""
     trajectory = case.trajectory
     dates = list(
         trajectory.allowed_dates
@@ -873,7 +1045,7 @@ def _infer_dilation_baseline(
         else trajectory.dates
     )
     history_dates = case.history_dates or tuple(str(date) for date in dates)
-    base_date = history_dates[0] if anchor == "first" else history_dates[-1]
+    base_date = history_dates[-1]
     (base_labels, base_time), affine = trajectory.load_labels_for_inr(
         selected_date=str(base_date),
         absolute_day_number=True,
@@ -1197,7 +1369,7 @@ def _point_lstm_latent(
 def _point_lstm_zero_embedding(
     loaded: LoadedModel, device: torch.device
 ) -> torch.Tensor | None:
-    """Zero lesion embedding = how the Point-LSTM treats an unseen lesion."""
+    """Zero lesion embedding = how the Point-LSTM / Point-Mamba treat an unseen lesion."""
     model = loaded.model
     if not getattr(model, "use_lesion_embedding", False):
         return None
@@ -1235,7 +1407,7 @@ def _infer_point_lstm(
     with torch.inference_mode():
         for start in _print_progress(
             range(0, count, chunk_size),
-            f"plstm {target_volume.time_point:g}d grid",
+            f"{loaded.family} {target_volume.time_point:g}d grid",
             "chunks",
         ):
             end = min(start + chunk_size, count)
@@ -1464,7 +1636,22 @@ def _fit_embedding(
     continuous_patient_idx: int = 0,
     basis_row_indices: torch.Tensor | None = None,
     min_learning_rate: float = EMBEDDING_MIN_LR,
-) -> torch.Tensor:
+    dense: DenseSupport | None = None,
+    dense_bce_weight: float = 0.1,
+    dense_negatives: int = 16384,
+    scheduler_patience: int = 8,
+    return_combination: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Two-phase embedding fit: convex combination of the trained rows on the
+    sampled support points, then the vector itself at 1 % of the lr.
+
+    With ``dense`` (INR / NODE, --embedding-fit improved) the direct phase is
+    fitted on every voxel of the support crops instead (BCE weight
+    ``dense_bce_weight`` + soft Dice, one step per support scan per epoch,
+    scheduler stepped per epoch with ``scheduler_patience``) and ends on its
+    epoch with the best hard Dice on the support crops, not on the last one
+    (the dense fit can collapse to an empty prediction it never leaves).
+    ``return_combination`` also returns the result of the first phase."""
     if epochs < 1:
         raise ValueError("--embedding-epochs must be positive.")
     if combination_epochs < 0:
@@ -1525,15 +1712,18 @@ def _fit_embedding(
             return embedding_for_output(output)
 
         embedding_hook = embedding_layer.register_forward_hook(hook)
+        use_dense = dense is not None and not project_coefficients and loaded.family != "lstm"
         scheduler = optim.lr_scheduler.ReduceLROnPlateau(
-            optimizer, patience=25
+            optimizer, patience=scheduler_patience if use_dense else 25
         )
+        best_dice, best_state = -1.0, None
         try:
-            for _epoch in _print_progress(
+            bar = _print_progress(
                 range(phase_length),
-                f"{loaded.family} embedding {phase_name}",
+                f"{loaded.family} {case.lesion_id} {phase_name}",
                 "epochs",
-            ):
+            )
+            for _epoch in bar:
                 if loaded.family == "lstm":
                     assert support_sequence is not None
                     grids, times = (
@@ -1560,6 +1750,35 @@ def _fit_embedding(
                             coefficients.copy_(
                                 _project_onto_simplex(coefficients)
                             )
+                elif use_dense:
+                    # one step per support scan, random order; all lesion voxels
+                    # + importance-weighted background of the crop
+                    losses, intersection, predicted_sum, target_sum = [], 0.0, 0.0, 0.0
+                    for scan_index in random.sample(range(len(dense.scans)), len(dense.scans)):
+                        coords, labels, weights = dense.step_batch(
+                            dense.scans[scan_index], dense_negatives
+                        )
+                        patient_idx = torch.full(
+                            (1,), continuous_patient_idx, dtype=torch.long, device=device
+                        )
+                        optimizer.zero_grad()
+                        logits = model(coords, patient_idx)
+                        bce, dice = weighted_bce_dice(logits, labels, weights)
+                        loss = dense_bce_weight * bce + dice
+                        loss.backward()
+                        optimizer.step()
+                        losses.append(loss.item())
+                        with torch.no_grad():
+                            hard = (logits >= 0).reshape(labels.shape)
+                            positive = labels >= 0.5
+                            intersection += float((weights * (hard & positive)).sum())
+                            predicted_sum += float((weights * hard).sum())
+                            target_sum += float((weights * positive).sum())
+                    scheduler.step(float(np.mean(losses)))
+                    epoch_dice = (2.0 * intersection + 1e-6) / (predicted_sum + target_sum + 1e-6)
+                    if epoch_dice > best_dice:
+                        best_dice, best_state = epoch_dice, parameter.detach().clone()
+                    last_dice = epoch_dice
                 else:
                     epoch_samples = _prepare_continuous_support(
                         loaded, case, samples_per_epoch
@@ -1588,8 +1807,16 @@ def _fit_embedding(
                                 coefficients.copy_(
                                     _project_onto_simplex(coefficients)
                                 )
+                bar.set_postfix(
+                    lr=f"{optimizer.param_groups[0]['lr']:.0e}",
+                    **({"support_dice": f"{last_dice:.3f}"} if use_dense else {}),
+                    refresh=False,
+                )
                 if learning_rate_exhausted(optimizer, min_learning_rate):
                     break  # settled: the scheduler has run the lr down
+            if best_state is not None and best_dice > last_dice:
+                with torch.no_grad():
+                    parameter.copy_(best_state)  # best epoch on the support crops
         finally:
             embedding_hook.remove()
 
@@ -1625,6 +1852,8 @@ def _fit_embedding(
             direct_optimizer,
             project_coefficients=False,
         )
+        if return_combination:
+            return direct_embedding.detach().clone(), fitted_embedding.detach().clone()
         return direct_embedding.detach().clone()
     finally:
         for parameter, requires_grad in original_requires_grad.items():
@@ -1635,7 +1864,7 @@ def _fit_embedding(
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Evaluate MLflow INR, Neural ODE, and/or LSTM runs alongside "
+            "Evaluate MLflow INR, Neural ODE, LSTM, Point-LSTM and/or Point-Mamba runs alongside "
             "calculated dilation baselines on a shared uniform spatial grid."
         )
     )
@@ -1677,6 +1906,16 @@ def _parse_args() -> argparse.Namespace:
         "--max-cases",
         type=int,
         help="Optional limit on the number of validation targets, for smoke tests",
+    )
+    parser.add_argument(
+        "--max-horizon-days",
+        type=float,
+        default=None,
+        help=(
+            "Skip extrapolation targets more than this many days after their lesion's "
+            "last training scan; lesions are weighted by the targets they have left "
+            "(default: keep all). Interpolation targets and embedding tests are unaffected."
+        ),
     )
     parser.add_argument(
         "--skip-embedding-test",
@@ -1746,6 +1985,15 @@ def _parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--long-horizon-prediction",
+        action="store_true",
+        help=(
+            "New-lesion 'extrapolation' task only: fit all growth scans but the last "
+            "two, skip the second-to-last and predict only the last one (e.g. 5 scans: "
+            "fit 3, score the 5th). Embeddings and predictions are cached separately."
+        ),
+    )
+    parser.add_argument(
         "--embedding-workers",
         type=int,
         default=2,
@@ -1758,6 +2006,78 @@ def _parse_args() -> argparse.Namespace:
         "--embedding-yale-only",
         action="store_true",
         help="Use only YG_69FMUN9PHHKE_2 for the embedding tests (no PROTEAS lesions).",
+    )
+    parser.add_argument(
+        "--embedding-lesion-list",
+        type=Path,
+        default=None,
+        help=(
+            "JSON lesion list (utils.new_lesion_fit.save_lesion_list), e.g. "
+            "experiments/03_new_patient_fit/yale_15_big_growing_lesions.json: the "
+            "embedding tests use exactly these lesions with their stored growth "
+            "dates instead of YG_69FMUN9PHHKE_2 + PROTEAS."
+        ),
+    )
+    parser.add_argument(
+        "--embedding-only",
+        action="store_true",
+        help=(
+            "Run only the new-lesion embedding tests (models and baselines); the "
+            "validation scans of the training lesions are not evaluated."
+        ),
+    )
+    parser.add_argument(
+        "--embedding-fit",
+        choices=("improved", "arena"),
+        default="improved",
+        help=(
+            "INR / NODE embedding fit. improved (default): the sample-phase "
+            "combination is followed by a direct phase on every voxel of a crop "
+            "around the support masks (best support epoch kept), the threshold is "
+            "calibrated on the support crops, and the better of this fit, its first "
+            "phase and the arena fit (by support Dice) is used. arena: the original "
+            "fit at threshold 0.5. The LSTM always uses the arena fit."
+        ),
+    )
+    parser.add_argument(
+        "--embedding-improved-epochs",
+        type=int,
+        default=200,
+        help="Total epochs of the improved fit (first phase: --embedding-combination-epochs; default: 200).",
+    )
+    parser.add_argument(
+        "--embedding-dense-margin-mm",
+        type=float,
+        default=20.0,
+        help="Crop of the dense fit / calibration: support masks + this margin in mm (default: 20).",
+    )
+    parser.add_argument(
+        "--embedding-dense-bce-weight",
+        type=float,
+        default=0.1,
+        help="Weight of the BCE term next to the soft Dice in the dense phase (default: 0.1).",
+    )
+    parser.add_argument(
+        "--embedding-dense-negatives",
+        type=int,
+        default=16384,
+        help="Background voxels drawn per dense step, importance-weighted (default: 16384).",
+    )
+    parser.add_argument(
+        "--embedding-scheduler-patience",
+        type=int,
+        default=8,
+        help="Plateau patience in epochs of the dense phase's lr scheduler (default: 8).",
+    )
+    parser.add_argument(
+        "--no-embedding-threshold-calibration",
+        action="store_true",
+        help="Improved fit at threshold 0.5 (candidates are still compared on the support crops).",
+    )
+    parser.add_argument(
+        "--no-embedding-safety-net",
+        action="store_true",
+        help="Improved fit without the arena fit as a candidate.",
     )
     parser.add_argument(
         "--max-embedding-cases",
@@ -1791,8 +2111,9 @@ def _parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     if not any(getattr(args, f"{family}_run_id") for family in MODEL_CLASSES):
         parser.error(
-            "Provide at least one of --inr-run-id, --node-run-id, "
-            "--lstm-run-id, or --plstm-run-id."
+            "Provide at least one of "
+            + ", ".join(f"--{family}-run-id" for family in MODEL_CLASSES)
+            + "."
         )
     if args.resolution < 2:
         parser.error("--resolution must be at least 2.")
@@ -1804,6 +2125,10 @@ def _parse_args() -> argparse.Namespace:
         parser.error("--embedding-epochs must be positive.")
     if args.embedding_combination_epochs < 0:
         parser.error("--embedding-combination-epochs cannot be negative.")
+    if args.embedding_improved_epochs <= args.embedding_combination_epochs and args.embedding_fit == "improved":
+        parser.error("--embedding-improved-epochs must exceed --embedding-combination-epochs.")
+    if args.embedding_only and args.skip_embedding_test:
+        parser.error("--embedding-only and --skip-embedding-test exclude each other.")
     if args.embedding_lr <= 0:
         parser.error("--embedding-lr must be positive.")
     if args.embedding_batch_size < 1 or args.embedding_samples_per_epoch < 1:
@@ -1873,6 +2198,8 @@ def main() -> None:
         for lesion_id in sorted(common_ids)
     }
     cases = _make_cases(trajectories, validation, args.split)
+    if args.max_horizon_days is not None:
+        cases = _drop_long_horizons(cases, args.max_horizon_days)
     if args.max_cases is not None:
         cases = cases[: args.max_cases]
     if not cases:
@@ -1906,10 +2233,15 @@ def main() -> None:
     point_lstm_caches = {
         loaded.run_id: ScanCache(sdf_clip_mm=loaded.model.sdf_clip_mm)
         for loaded in models
-        if loaded.family == "plstm"
+        if loaded.family in POINT_FAMILIES
     }
 
+    if args.embedding_only:
+        # only the new-lesion tests; the validation lesions above still define
+        # the dilation baselines' global growth rate
+        cases = []
     rows = []
+    embedding_fit_rows: list[dict[str, Any]] = []
     embedding_lstm_datasets: dict[tuple[str, str], Any] = {}
     embedding_families = {
         loaded.family
@@ -1920,8 +2252,16 @@ def main() -> None:
     embedding_cases: list[dict[str, Any]] = []
     if not args.skip_embedding_test and embedding_families:
         task_selection = {split: EMBEDDING_TASKS[split] for split in args.embedding_tasks}
-        lesions = new_lesions(include_proteas=not args.embedding_yale_only)
+        if args.long_horizon_prediction and "extrapolation" in task_selection:
+            # hold out the last two scans, then score only the last one
+            task_selection["extrapolation"] = EMBEDDING_TASKS["extrapolation"] + 1
+        if args.embedding_lesion_list is not None:
+            lesions = load_lesion_list(args.embedding_lesion_list)
+        else:
+            lesions = new_lesions(include_proteas=not args.embedding_yale_only)
         for split, heldout, lesion_id, trajectory, support, held in task_cases(lesions, task_selection):
+            if args.long_horizon_prediction and split == "extrapolation":
+                held = held[-1:]  # the skipped scan(s) are neither fitted nor scored
             embedding_cases.append({
                 "split": split,
                 "heldout_scans": heldout,
@@ -1951,6 +2291,9 @@ def main() -> None:
         "query_points_per_target": str(args.resolution**3),
         "decision_threshold": "0.5",
         "split": args.split,
+        "max_horizon_days": (
+            f"{args.max_horizon_days:g}" if args.max_horizon_days is not None else "none"
+        ),
         "contact_sheets_enabled": str(args.plot_contact_sheets),
         "embedding_test_enabled": str(
             not args.skip_embedding_test and bool(embedding_families)
@@ -1960,10 +2303,7 @@ def main() -> None:
         "dilation_lesion_growth_rate_count": str(len(lesion_growth_rates)),
         "dilation_global_rate_lesion_count": str(len(all_lesion_rates)),
         "dilation_growth_rate_excludes_validation_timepoints": "true",
-        "inr_run_id": args.inr_run_id or "",
-        "node_run_id": args.node_run_id or "",
-        "lstm_run_id": args.lstm_run_id or "",
-        "plstm_run_id": args.plstm_run_id or "",
+        **{f"{family}_run_id": getattr(args, f"{family}_run_id") or "" for family in MODEL_CLASSES},
     }
     for loaded in models:
         validation_params[f"{loaded.family}_embedding_test_enabled"] = str(
@@ -1993,13 +2333,32 @@ def main() -> None:
                 "embedding_min_lr": str(args.embedding_min_lr),
                 "embedding_tasks": ",".join(
                     f"{split}(fit quality, all scans)" if EMBEDDING_TASKS[split] == 0
+                    else f"{split}(last 2 held out, last one scored)"
+                    if split == "extrapolation" and args.long_horizon_prediction
                     else f"{split}(last {EMBEDDING_TASKS[split]} held out)"
                     for split in args.embedding_tasks
                 ),
                 "embedding_workers": str(args.embedding_workers),
+                "embedding_long_horizon_prediction": str(args.long_horizon_prediction),
                 "embedding_cases": str(len(embedding_cases)),
                 "embedding_lesions": str(len({c["lesion_id"] for c in embedding_cases})),
                 "embedding_protocol": NEW_LESION_PROTOCOL,
+                "embedding_lesion_set": (
+                    args.embedding_lesion_list.stem if args.embedding_lesion_list is not None
+                    else "yale" if args.embedding_yale_only else "default"
+                ),
+                "embedding_only": str(args.embedding_only),
+                "embedding_fit": args.embedding_fit,
+                **({
+                    "embedding_improved_fit_families": ",".join(IMPROVED_FIT_FAMILIES),
+                    "embedding_improved_epochs": str(args.embedding_improved_epochs),
+                    "embedding_dense_margin_mm": str(args.embedding_dense_margin_mm),
+                    "embedding_dense_bce_weight": str(args.embedding_dense_bce_weight),
+                    "embedding_dense_negatives": str(args.embedding_dense_negatives),
+                    "embedding_scheduler_patience": str(args.embedding_scheduler_patience),
+                    "embedding_threshold_calibration": str(not args.no_embedding_threshold_calibration),
+                    "embedding_safety_net": str(not args.no_embedding_safety_net),
+                } if args.embedding_fit == "improved" else {}),
             }
         )
     for loaded in models:
@@ -2014,6 +2373,7 @@ def main() -> None:
         result_sums: dict[str, float],
         growth_rate: float | None = None,
     ) -> None:
+        overall.update(1)
         dice_score = _dice_results(result_sums)
         voxel_volume_cm3 = (200.0 / (args.resolution - 1)) ** 3 / 1000.0
         predicted_volume_cm3 = (
@@ -2055,20 +2415,51 @@ def main() -> None:
             device,
             growth_rate=growth_rate,
             inference_key=inference_key,
+            # new-lesion extrapolation cases only (their model names end in _embedding)
+            long_horizon=(
+                args.long_horizon_prediction
+                and model_name.endswith("_embedding")
+                and case.split == "extrapolation"
+            ),
         )
         return _cached_case_sums(
             cache_path, case, args.resolution**3, infer
         )
 
-    def fit_or_load_embedding(target: LoadedModel, info: dict[str, Any], lstm_dataset=None) -> torch.Tensor:
+    def model_index(target: LoadedModel, info: dict[str, Any]) -> int:
+        """Embedding row of the lesion in ``target``'s table; lesions of patients
+        added after training (id beyond the table) use row 0 (the fitted
+        embedding replaces the row's output anyway)."""
+        try:
+            rows = _embedding_module(target.model).num_embeddings
+        except TypeError:  # no embedding table (e.g. a Point-LSTM without lesion embedding)
+            rows = None
+        return lesion_index(info["trajectory"], patient_to_idx, rows)
+
+    def long_horizon(info: dict[str, Any]) -> bool:
+        """--long-horizon-prediction applies to the extrapolation task only."""
+        return args.long_horizon_prediction and info["split"] == "extrapolation"
+
+    def fit_or_load_embedding(
+        target: LoadedModel, info: dict[str, Any], lstm_dataset=None
+    ) -> tuple[torch.Tensor, float, dict[str, Any] | None]:
         """Fitted embedding of one (task, lesion) case on its support scans:
-        loaded from the embedding cache, or fitted on ``target`` and cached."""
-        lesion_id, trajectory, idx = info["lesion_id"], info["trajectory"], info["index"]
+        loaded from the embedding cache, or fitted on ``target`` and cached.
+        Returns (embedding, decision threshold, fit details or None).
+
+        --embedding-fit improved (INR / NODE): candidates "main" (sample-phase
+        combination, then the dense direct phase), "main_combination" (its
+        first phase alone) and, unless --no-embedding-safety-net, "arena" (the
+        original fit with the --embedding-* settings). Each gets the threshold
+        with the best Dice on the dense support crops; the candidate with the
+        best such Dice is used. Held-out scans are never looked at."""
+        lesion_id, trajectory = info["lesion_id"], info["trajectory"]
+        idx = model_index(target, info)
         training_ids = training_lesion_ids(
             int(_literal_param(target.params, "lesion_trajectories_with_more_than_n_scans", 6)),
             bool(_literal_param(target.params, "use_only_growing_lesions", True)),
         )
-        if trajectory.patient_id in patient_to_idx and idx in training_ids:
+        if trajectory.patient_id in patient_to_idx and global_lesion_id(trajectory, patient_to_idx) in training_ids:
             raise ValueError(
                 f"{lesion_id} is a training lesion of {target.run_id}; "
                 "the embedding test needs an unseen lesion."
@@ -2095,9 +2486,56 @@ def main() -> None:
                     min_learning_rate=args.embedding_min_lr,
                 )
 
-            return _load_or_fit_embedding(
-                _embedding_cache_path(target, args, lesion_id, info["support"], device), device, fit
+            def arena_fit() -> torch.Tensor:
+                return _load_or_fit_embedding(
+                    _embedding_cache_path(
+                        target, args, lesion_id, info["support"], device, long_horizon(info)
+                    ),
+                    device, fit,
+                )
+
+            if args.embedding_fit != "improved" or target.family not in IMPROVED_FIT_FAMILIES:
+                return arena_fit(), 0.5, None
+
+            path = _improved_embedding_cache_path(
+                target, args, lesion_id, info["support"], device, long_horizon(info)
             )
+            cached = _load_improved_embedding(path, device)
+            if cached is not None:
+                return cached
+            dense = DenseSupport(trajectory, info["support"], args.embedding_dense_margin_mm, device)
+            _seed_embedding_fit(args.embedding_seed)
+            main_embedding, combination = _fit_embedding(
+                target, fit_case, 0, None,
+                args.embedding_improved_epochs, args.embedding_combination_epochs,
+                args.embedding_lr, args.embedding_batch_size,
+                args.embedding_samples_per_epoch, device,
+                continuous_patient_idx=idx, basis_row_indices=basis,
+                min_learning_rate=args.embedding_min_lr,
+                dense=dense, dense_bce_weight=args.embedding_dense_bce_weight,
+                dense_negatives=args.embedding_dense_negatives,
+                scheduler_patience=args.embedding_scheduler_patience,
+                return_combination=True,
+            )
+            candidates = {"main": main_embedding, "main_combination": combination}
+            if not args.no_embedding_safety_net:
+                candidates["arena"] = arena_fit()
+            details: dict[str, Any] = {}
+            for name, vector in candidates.items():
+                threshold, dice, dice_05 = calibrate_threshold(
+                    target.model, idx, vector, dense, args.chunk_size, device
+                )
+                if args.no_embedding_threshold_calibration:
+                    threshold, dice = 0.5, dice_05
+                details[f"threshold_{name}"] = threshold
+                details[f"support_dice_{name}"] = dice
+            preference = {"main": 2, "main_combination": 1, "arena": 0}
+            chosen = max(candidates, key=lambda n: (details[f"support_dice_{n}"], preference[n]))
+            details = {"chosen_fit": chosen, "threshold": details[f"threshold_{chosen}"],
+                       "support_dice": details[f"support_dice_{chosen}"], **details}
+            del dense
+            _save_improved_embedding(path, candidates[chosen], details)
+            return candidates[chosen].detach(), float(details["threshold"]), details
         finally:
             if region_prior is not None:
                 region_prior.set_box(idx, saved_box)
@@ -2109,9 +2547,14 @@ def main() -> None:
         The evaluation afterwards loads them from the embedding cache."""
         if args.embedding_workers <= 1 or loaded.family not in ("inr", "node"):
             return
+        cache_path = (
+            _improved_embedding_cache_path if args.embedding_fit == "improved" else _embedding_cache_path
+        )
         pending = [
             info for info in embedding_cases
-            if not _embedding_cache_path(loaded, args, info["lesion_id"], info["support"], device).is_file()
+            if not cache_path(
+                loaded, args, info["lesion_id"], info["support"], device, long_horizon(info)
+            ).is_file()
         ]
         if not pending:
             return
@@ -2143,19 +2586,19 @@ def main() -> None:
     def run_embedding_case(loaded: LoadedModel, info: dict[str, Any]) -> None:
         """Score one (task, lesion) case: fit (or load) the embedding on the
         support scans and evaluate the evaluation scans."""
-        lesion_id, trajectory, idx = info["lesion_id"], info["trajectory"], info["index"]
+        lesion_id, trajectory = info["lesion_id"], info["trajectory"]
+        idx = model_index(loaded, info)
         support, targets = info["support"], info["heldout_dates"]
         tag = f"{info['split']}_{lesion_id}"
 
-        if loaded.family == "plstm":
-            if info["heldout_scans"] == 0:
-                return  # fit quality: the Point-LSTM fits nothing
-            # Nothing to fit: predicts the held-out scans from the support scans.
+        if loaded.family in POINT_FAMILIES:
+            # Nothing to fit: each scored scan is predicted from the observed
+            # scans before it (trajectory: scans 2..n, each from its predecessors).
             zero_embedding = _point_lstm_zero_embedding(loaded, device)
-            for date in targets:
-                case = _embedding_case(info, date)
+            target_cases = _embedding_target_cases(info)
+            for case in target_cases:
                 sums = cached_result(
-                    "plstm_embedding",
+                    f"{loaded.family}_embedding",
                     loaded.run_id,
                     case,
                     lambda target_volume, case=case: _infer_point_lstm(
@@ -2170,13 +2613,13 @@ def main() -> None:
                         else "observed-history"
                     ),
                 )
-                record_result("plstm_embedding", loaded.run_id, case, sums)
+                record_result(f"{loaded.family}_embedding", loaded.run_id, case, sums)
             if args.plot_contact_sheets:
                 _plot_point_lstm_contact_sheet(
                     loaded, lesion_id, trajectory,
-                    [(tuple(support), date) for date in targets],
+                    [(case.history_dates, case.target_date) for case in target_cases],
                     idx, point_lstm_caches[loaded.run_id],
-                    contact_dir / f"plstm_embedding_{tag}.png",
+                    contact_dir / f"{loaded.family}_embedding_{tag}.png",
                     device, embedding_override=zero_embedding,
                 )
             return
@@ -2194,8 +2637,22 @@ def main() -> None:
             if lstm_dataset is None:
                 return
 
-        fitted_embedding = fit_or_load_embedding(loaded, info, lstm_dataset)
+        fitted_embedding, threshold, details = fit_or_load_embedding(loaded, info, lstm_dataset)
         fitted_embedding_key = _embedding_fingerprint(fitted_embedding)
+        if threshold != 0.5:
+            fitted_embedding_key += f"-threshold{threshold:g}"
+        if details is not None:
+            embedding_fit_rows.append({
+                "model": f"{loaded.family}_embedding", "run_id": loaded.run_id,
+                "split": info["split"], "lesion_id": lesion_id, **details,
+            })
+            print(
+                f"{loaded.family} {tag}: chose {details['chosen_fit']} at threshold "
+                f"{details['threshold']:g} (support Dice "
+                + ", ".join(f"{k[len('support_dice_'):]} {v:.3f}" for k, v in details.items()
+                            if k.startswith("support_dice_"))
+                + ")"
+            )
         region_prior = getattr(loaded.model, "region_prior", None)
         saved_region_box = region_prior.get_box(idx) if region_prior is not None else None
         try:
@@ -2216,6 +2673,7 @@ def main() -> None:
                         loaded, target_volume, idx, args.resolution,
                         args.chunk_size, device,
                         embedding_override=fitted_embedding,
+                        threshold=threshold,
                     )
                 sums = cached_result(
                     f"{loaded.family}_embedding", loaded.run_id, case, infer,
@@ -2241,6 +2699,29 @@ def main() -> None:
             if region_prior is not None:
                 region_prior.set_box(idx, saved_region_box)
 
+    # One bar over everything that gets scored: each scored scan of every model
+    # and baseline, validation and new-lesion tasks (ETA assumes equal cost).
+    embedding_targets = {
+        "fitted": sum(len(info["heldout_dates"]) for info in embedding_cases),
+        "from_history": sum(len(_embedding_target_cases(info)) for info in embedding_cases),
+    }
+    total_targets = 0
+    for loaded in models:
+        total_targets += len(cases)
+        if not args.skip_embedding_test and loaded.family in EMBEDDING_SUPPORTED_FAMILIES:
+            total_targets += embedding_targets[
+                "from_history" if loaded.family in POINT_FAMILIES else "fitted"
+            ]
+    total_targets += len(BASELINE_NAMES) * (len(cases) + embedding_targets["from_history"])
+    overall = tqdm(
+        total=total_targets,
+        desc="All tasks",
+        unit=" scans",
+        position=0,
+        dynamic_ncols=True,
+        file=sys.stderr,
+    )
+
     for loaded in models:
         for case in _print_progress(
             cases,
@@ -2258,7 +2739,7 @@ def main() -> None:
                     args.chunk_size,
                     device,
                 )
-            elif loaded.family == "plstm":
+            elif loaded.family in POINT_FAMILIES:
                 patient_idx = (
                     int(patient_to_idx[case.trajectory.patient_id]) * 100
                     + int(case.trajectory.label_id)
@@ -2314,7 +2795,7 @@ def main() -> None:
                         output_path,
                         device,
                     )
-                elif loaded.family == "plstm":
+                elif loaded.family in POINT_FAMILIES:
                     _plot_point_lstm_contact_sheet(
                         loaded,
                         case.lesion_id,
@@ -2382,7 +2863,6 @@ def main() -> None:
                     growth_rate,
                     args.resolution,
                     args.chunk_size,
-                    anchor=_baseline_anchor(model_name),
                 ),
                 growth_rate=growth_rate,
                 inference_key=DILATION_CACHE_KEY,
@@ -2400,22 +2880,27 @@ def main() -> None:
         if embedding_cases:
             embedding_model_name = f"{model_name}_embedding"
             for info in _print_progress(
-                [info for info in embedding_cases if info["heldout_scans"] > 0],
+                embedding_cases,
                 f"Evaluating {embedding_model_name}",
                 "cases",
             ):
-                embedding_growth_rate = _baseline_growth_rate(
-                    model_name, global_growth_rate, info["growth_rate"]
-                )
-                for date in info["heldout_dates"]:
-                    case = _embedding_case(info, date)
+                # Each scored scan from the observed scans before it: copy the
+                # last one, or dilate it (global rate; lesion rate from the first
+                # and last observed scan, 0 with one observed scan).
+                for case in _embedding_target_cases(info):
+                    lesion_rate = (
+                        info["growth_rate"] if info["heldout_scans"] > 0
+                        else float(calculate_lesion_growth_rate_mm(case.trajectory, case.history_dates))
+                    )
+                    embedding_growth_rate = _baseline_growth_rate(
+                        model_name, global_growth_rate, lesion_rate
+                    )
                     sums = cached_result(
                         embedding_model_name,
                         "computed",
                         case,
                         lambda target_volume, case=case, rate=embedding_growth_rate: _infer_dilation_baseline(
                             case, target_volume, rate, args.resolution, args.chunk_size,
-                            anchor=_baseline_anchor(model_name),
                         ),
                         growth_rate=embedding_growth_rate,
                         inference_key=DILATION_CACHE_KEY,
@@ -2428,11 +2913,30 @@ def main() -> None:
             if embedding_metrics:
                 mlflow.log_metrics(embedding_metrics)
 
+    overall.close()
     results_path = artifact_dir / "validation_arena_results.csv"
     with results_path.open("w", newline="", encoding="utf-8") as file:
         writer = csv.DictWriter(file, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
+    if embedding_fit_rows:
+        fit_path = artifact_dir / "embedding_fits.csv"
+        fieldnames = list(dict.fromkeys(key for row in embedding_fit_rows for key in row))
+        with fit_path.open("w", newline="", encoding="utf-8") as file:
+            writer = csv.DictWriter(file, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(embedding_fit_rows)
+        for model_name in sorted({row["model"] for row in embedding_fit_rows}):
+            model_rows = [row for row in embedding_fit_rows if row["model"] == model_name]
+            for split in ("trajectory", "extrapolation"):
+                split_rows = [row for row in model_rows if row["split"] == split]
+                if split_rows:
+                    choices = {name: sum(row["chosen_fit"] == name for row in split_rows)
+                               for name in ("main", "main_combination", "arena")}
+                    validation_params[f"{model_name}_{split}_chosen_fits"] = json.dumps(choices)
+                    validation_params[f"{model_name}_{split}_median_threshold"] = str(
+                        float(np.median([row["threshold"] for row in split_rows]))
+                    )
     if embedding_cases:
         (artifact_dir / "embedding_cases.json").write_text(json.dumps([
             {key: value for key, value in info.items() if key != "trajectory"}
