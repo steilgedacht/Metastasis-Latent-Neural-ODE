@@ -91,19 +91,24 @@ class LesionDataset(Dataset):
             )
             num_neg_needed = target_sample_count - num_pos_samples
 
-        neg_coords = border_samples_coords.tolist()
+        # Arrays instead of Python lists (the list conversion was most of the
+        # sampling time); same random draws and samples as before.
+        neg_coords = border_samples_coords
 
         if len(neg_coords) > num_neg_needed // self.proportion_dialation_background:
-            neg_coords = [neg_coords[i] for i in np.random.choice(len(neg_coords), size=num_neg_needed // 2, replace=True).tolist()]
+            neg_coords = neg_coords[np.random.choice(len(neg_coords), size=num_neg_needed // 2, replace=True)]
 
-        while len(neg_coords) < num_neg_needed:
+        parts = [neg_coords]
+        collected = len(neg_coords)
+        while collected < num_neg_needed:
             candidate_coords = np.array([
                 np.random.randint(0, s, num_neg_needed) for s in labels.shape
             ]).T
             is_bg = labels[candidate_coords[:,0], candidate_coords[:,1], candidate_coords[:,2]] <= 0.5
-            neg_coords.extend(candidate_coords[is_bg])
-        
-        neg_coords = np.array(neg_coords)[:num_neg_needed]
+            parts.append(candidate_coords[is_bg])
+            collected += int(is_bg.sum())
+
+        neg_coords = np.concatenate(parts, axis=0)[:num_neg_needed]
         
         if len(pos_coords) == 0:
             all_sampled_indices = np.concatenate([neg_coords, neg_coords], axis=0)
