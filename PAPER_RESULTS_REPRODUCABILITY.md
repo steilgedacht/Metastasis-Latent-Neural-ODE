@@ -99,7 +99,7 @@ class Config:
 
     # Instantiate loss with dynamic weighting
     loss_fn = Loss_BCE_Dice_TV(
-        lambda_space=0.0,
+        lambda_space=3e-3,
         lambda_time=0.001,
         use_dynamic_pos_weight=False,
     )
@@ -304,7 +304,7 @@ class Config:
     only_train = False
 
     from utils.loss_node import Loss_BCE_Dice_TV
-    loss_fn = Loss_BCE_Dice_TV(lambda_space=0.0, lambda_time=0.0, use_dynamic_pos_weight=False)
+    loss_fn = Loss_BCE_Dice_TV(lambda_space=3e-3, lambda_time=0.001, use_dynamic_pos_weight=False)
 
 
     """ Model parameters """
@@ -407,7 +407,7 @@ class Config:
     only_train = False
 
     from utils.loss_node import Loss_BCE_Dice_TV
-    loss_fn = Loss_BCE_Dice_TV(lambda_space=0.0, lambda_time=0.0, use_dynamic_pos_weight=False)
+    loss_fn = Loss_BCE_Dice_TV(lambda_space=3e-3, lambda_time=0.001, use_dynamic_pos_weight=False)
 
 
     """ Model parameters """
