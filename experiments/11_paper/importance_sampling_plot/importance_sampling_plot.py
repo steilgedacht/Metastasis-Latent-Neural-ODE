@@ -91,7 +91,35 @@ o = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}"
 # overview
 from shapely import affinity
 OX, OY, OW, OH = 8, PY, 180, PH
-o.append(f'<rect x="{OX}" y="{OY}" width="{OW}" height="{OH}" rx="6" fill="#FFFFFF" stroke="#3A3A3A" stroke-width="1"/>')
+# real MRI slice behind the overview panel (alpha 0.25); background made white so the panel stays light
+import base64, io, os
+import nibabel as nib
+from PIL import Image as PILImage
+MRI_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..",
+                        "data/entire_yale_dataset/PRE_POST_YBML/YG_B3IQ5SB5YX54/2018-02-20/"
+                        "YG_B3IQ5SB5YX54_2018-02-20_10-26-01_PRE.nii.gz")
+MRI_SLICE = 22
+vol = nib.load(os.path.normpath(MRI_PATH)).get_fdata()
+sl = vol[:, :, MRI_SLICE].T[::-1, :]              # axial slice, anterior up
+lo, hi = np.percentile(sl, [1, 99.5])
+gray = np.clip((sl - lo) / (hi - lo), 0, 1)
+ys, xs = np.nonzero(gray > 0.08)                  # brain bounding box
+cy_, cx_ = (ys.min() + ys.max()) / 2, (xs.min() + xs.max()) / 2
+half = max(ys.max() - ys.min(), xs.max() - xs.min()) / 2 * 1.05
+y0, x0 = int(round(cy_ - half)), int(round(cx_ - half))
+crop = np.zeros((int(2 * half), int(2 * half)))
+src = gray[max(y0, 0):y0 + int(2 * half), max(x0, 0):x0 + int(2 * half)]
+crop[:src.shape[0], :src.shape[1]] = src
+img8 = np.where(crop > 0.08, 255 - crop * 255, 255).astype(np.uint8)   # dark tissue on white
+img8 = np.rot90(img8, k=-1).copy()                                     # rotate 90 degrees clockwise
+buf = io.BytesIO()
+PILImage.fromarray(img8, mode="L").resize((540, 540), PILImage.LANCZOS).convert("RGB").save(buf, format="PNG")
+mri_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+o.append(f'<defs><clipPath id="mri_clip"><rect x="{OX}" y="{OY}" width="{OW}" height="{OH}" rx="6"/></clipPath></defs>')
+o.append(f'<rect x="{OX}" y="{OY}" width="{OW}" height="{OH}" rx="6" fill="#FFFFFF" stroke="none"/>')
+o.append(f'<image x="{OX}" y="{OY}" width="{OW}" height="{OH}" opacity="0.25" clip-path="url(#mri_clip)" '
+         f'preserveAspectRatio="xMidYMid meet" href="data:image/png;base64,{mri_b64}"/>')
+o.append(f'<rect x="{OX}" y="{OY}" width="{OW}" height="{OH}" rx="6" fill="none" stroke="#3A3A3A" stroke-width="1"/>')
 def crom(P, closed=True, n=24):
     P = np.array(P, float); m = len(P); out = []
     rng = range(m) if closed else range(m - 1)
@@ -116,25 +144,6 @@ brain = Polygon(np.c_[bxs, bys])
 rr0 = 1 - notch(tb, 0, 0.09, 0.03) - notch(tb, np.pi, 0.09, 0.025)
 skull = Polygon(np.c_[bcx + (BA + 6) * rr0 * np.cos(tb), bcy + (BB + 6) * rr0 * np.sin(tb) * (1 - 0.09 * np.cos(tb))])
 U = lambda u, v: (bcx + BA * u, bcy + BB * v * (1 - 0.09 * u))
-o.append('<g opacity="0.2">')
-o.append(f'<path d="{path(skull)}" fill="#FFFFFF" stroke="#7A7A7A" stroke-width="2.2"/>')
-o.append(f'<path d="{path(brain)}" fill="#DADADA" stroke="#7A7A7A" stroke-width="1"/>')
-def line(P, w=0.8, col=None, op=1, n=12):
-    A = crom([U(*p) for p in P], closed=False, n=n)
-    return (f'<path d="M' + " L".join(f"{x:.1f},{y:.1f}" for x, y in A) +
-            f'" fill="none" stroke="{col or "#7A7A7A"}" stroke-width="{w}" stroke-linecap="round" stroke-linejoin="round" opacity="{op}"/>')
-o.append(line([(0.95, 0), (0.6, 0.0), (0.32, 0.0)], 0.9))
-o.append(line([(-0.96, 0), (-0.7, 0.0), (-0.46, 0.0)], 0.9))
-for sg in (-1, 1):
-    o.append(line([(0.30, sg*0.05), (0.16, sg*0.10), (-0.05, sg*0.11), (-0.25, sg*0.16), (-0.37, sg*0.23), (-0.50, sg*0.17)], 2.4, "#6E6E6E", 1))
-    o.append(line([(0.12, sg*0.97), (0.06, sg*0.75), (0.10, sg*0.58), (-0.04, sg*0.52), (-0.18, sg*0.60)], 0.9))
-    for (t0, dv) in [(0.75, 0.12), (0.55, -0.1), (0.35, 0.1), (-0.25, -0.1), (-0.45, 0.12), (-0.65, -0.1), (-0.82, 0.1)]:
-        th0 = np.arccos(t0) if True else 0
-        u0, v0 = t0, sg * np.sqrt(max(0, 1 - t0 ** 2)) * 0.98
-        o.append(line([(u0, v0), (u0 * 0.88 + dv * 0.2, v0 * 0.82), (u0 * 0.78 - dv * 0.1, v0 * 0.66)], 0.7))
-    for (u0, v0) in [(0.62, 0.22), (-0.62, 0.25), (0.45, 0.32)]:
-        o.append(line([(u0, sg * v0), (u0 * 0.9, sg * (v0 + 0.1)), (u0 * 0.85, sg * (v0 + 0.05))], 0.7, None, 1))
-o.append('</g>')
 bc = U(0.38, -0.42)
 k = 0.075
 zw, zh = PW * k, PH * k
@@ -175,7 +184,7 @@ o.append(f'<rect x="{PX}" y="{PY}" width="{PW}" height="{PH}" rx="6" fill="none"
 import json, os
 HIST = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "dice_histories.json")))
 CX = 598
-TX0, TX1, TY0, TY1 = 648, 826, 78, 170
+TX0, TX1, TY0, TY1 = 648, 826, 66, 170
 XMAX, YMAX = 60000, 0.8
 X = lambda s: TX0 + s / XMAX * (TX1 - TX0)
 Y = lambda v: TY1 - v / YMAX * (TY1 - TY0)
@@ -189,34 +198,13 @@ for s_, lab in ((0, "0"), (20000, "20k"), (40000, "40k"), (60000, "60k")):
 o.append(f'<text x="{(TX0+TX1)/2:.1f}" y="{TY1+24}" font-size="9.5" text-anchor="middle" fill="{C["sub"]}">training step</text>')
 o.append(f'<text x="{CX+6}" y="{(TY0+TY1)/2:.1f}" font-size="9.5" text-anchor="middle" fill="{C["sub"]}" transform="rotate(-90 {CX+6} {(TY0+TY1)/2:.1f})">Dice score interpolation</text>')
 o.append(f'<path d="M{TX0},{TY0}V{TY1}H{TX1}" fill="none" stroke="{C["ink"]}" stroke-width="0.8"/>')
-series = [("importance sampl., Cosine WarmRestarts LR scheduler", "importance", C["les"], HIST["importance"]),
-          ("random sampl., Cosine WarmRestarts LR scheduler", "random_same_lr", BLUE_DARK, HIST["random_same_lr"]),
-          ("random sampl., Cosine LR scheduler", "random_cosine", BLUE_LIGHT, HIST["random_cosine"])]
-def lr_symbol(x0, ky, col, restart, total=20):
-    """Small LR-schedule symbol drawn after a key label, baseline ky."""
-    top, bot, n = ky - 8, ky + 1, 24
-    cyc = lambda xs, L: [(xs + L * u / n, top + (bot - top) * (1 - math.cos(math.pi * u / n)) / 2) for u in range(n + 1)]
-    if restart:  # warm restart: second cycle 3x as long as the first
-        L1 = total / 4
-        pts_sym = cyc(x0, L1) + [(x0 + L1, top)] + cyc(x0 + L1, 3 * L1)[1:]
-    else:        # plain cosine decay: one half-period
-        pts_sym = cyc(x0, total)
-    d = "M" + " L".join(f"{x:.1f},{y:.1f}" for x, y in pts_sym)
-    return f'<path d="{d}" fill="none" stroke="{col}" stroke-width="1.5" stroke-linejoin="round"/>'
+series = [("importance sampling", "importance", C["les"], HIST["importance"]),
+          ("random sampling", "random_same_lr", BLUE_DARK, HIST["random_same_lr"])]
 KEY_FS = 9
-def text_width(txt, fs):
-    """Rendered width in px of a plain text label, measured with Arial/Helvetica metrics (Liberation Sans)."""
-    from PIL import ImageFont
-    f = ImageFont.truetype("/usr/share/fonts/liberation/LiberationSans-Regular.ttf", 100)
-    return f.getlength(txt) * fs / 100
-LEGEND_COL = {"random_same_lr": BLUE_LIGHT, "random_cosine": BLUE_DARK}  # legend-only swap of the two blues
 for i, (label, key, col, pts) in enumerate(series):
     ky = PY + 33 + i * 12
-    col = LEGEND_COL.get(key, col)
     o.append(f'<line x1="{CX}" y1="{ky-3}" x2="{CX+14}" y2="{ky-3}" stroke="{col}" stroke-width="1.8"/>')
     o.append(f'<text x="{CX+19}" y="{ky}" font-size="{KEY_FS}" fill="{C["ink"]}">{label}</text>')
-    # symbol directly after the label's rendered end (measured with the font the SVG falls back to)
-    o.append(lr_symbol(CX + 19 + text_width(label, KEY_FS) + 2, ky, col, restart=(key != "random_cosine")))
 for label, key, col, pts in series:
     poly = " ".join(f"{X(s_):.1f},{Y(v):.1f}" for s_, v in pts)
     o.append(f'<polyline points="{poly}" fill="none" stroke="{col}" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>')
