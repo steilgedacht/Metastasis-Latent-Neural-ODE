@@ -91,12 +91,17 @@ def global_lesion_id(trajectory, patient_to_idx=None):
     return int(patient_to_idx[trajectory.patient_id]) * 100 + int(trajectory.label_id)
 
 
-def lesion_index(trajectory, patient_to_idx=None):
+def lesion_index(trajectory, patient_to_idx=None, num_rows=None):
     """Model index for a new lesion: the Yale id, or EXTERNAL_LESION_INDEX for
-    lesions of other datasets (not in patient_to_idx)."""
+    lesions of other datasets (not in patient_to_idx) and, if ``num_rows`` (the
+    size of the model's embedding table) is given, for Yale lesions whose id
+    lies beyond the table (patients added to patient_to_idx after the model was
+    trained; indexing them would be a CUDA device-side assert)."""
     patient_to_idx = patient_to_idx or _patient_to_idx()
     if trajectory.patient_id in patient_to_idx:
-        return global_lesion_id(trajectory, patient_to_idx)
+        index = global_lesion_id(trajectory, patient_to_idx)
+        if num_rows is None or index < num_rows:
+            return index
     return EXTERNAL_LESION_INDEX
 
 
@@ -132,6 +137,54 @@ def new_lesions(include_proteas=True):
                 )
             lesions.append((lesion_name(trajectory), trajectory))
     return lesions
+
+
+def growth_volumes_ml(trajectory):
+    """Lesion volume [ml] at each growth scan; ``sizes`` holds ln(volume in litres)."""
+    import math
+
+    dates = [str(d) for d in trajectory.dates]
+    return [1000.0 * math.exp(float(trajectory.sizes[dates.index(d)])) for d in lesion_dates(trajectory)]
+
+
+def random_yale_lesions(count, growth_scans, seed=0, exclude_ids=(), min_final_ml=0.0,
+                        min_growth_fold=1.0):
+    """[(lesion_id, trajectory)] of ``count`` random Yale lesions whose growth
+    phase (allowed_dates) has exactly ``growth_scans`` scans, sorted by id.
+
+    The draw only depends on ``seed`` (candidates are sorted by lesion id
+    before sampling). NEW_LESION and the global ids in ``exclude_ids`` (e.g.
+    the model's training lesions) are never drawn; a model trained on lesions
+    with >= n growth scans has seen none with fewer anyway.
+
+    ``min_final_ml`` / ``min_growth_fold`` keep only lesions whose volume at
+    the last growth scan is at least that many ml / that many times the volume
+    at the first growth scan (defaults keep all).
+    """
+    import random
+
+    patient_to_idx = _patient_to_idx()
+    excluded = set(int(i) for i in exclude_ids)
+    candidates = []
+    for trajectory in MRI_Dataloader().iterate_trajectories():
+        if (trajectory.patient_id, trajectory.label_id) == NEW_LESION:
+            continue
+        trajectory.extract_growth_phase(trajectory.sizes)  # sets allowed_dates
+        if len(lesion_dates(trajectory)) != growth_scans:
+            continue
+        if global_lesion_id(trajectory, patient_to_idx) in excluded:
+            continue
+        if min_final_ml > 0 or min_growth_fold > 1:  # no filter by default (keeps the old draws)
+            volumes = growth_volumes_ml(trajectory)
+            if volumes[-1] < min_final_ml or volumes[-1] < min_growth_fold * volumes[0]:
+                continue
+        candidates.append((lesion_name(trajectory), trajectory))
+    candidates.sort(key=lambda item: item[0])
+    if len(candidates) < count:
+        raise ValueError(f"Only {len(candidates)} Yale lesions with {growth_scans} growth scans "
+                         f"(final >= {min_final_ml} ml, growth >= {min_growth_fold}x), "
+                         f"{count} requested.")
+    return sorted(random.Random(seed).sample(candidates, count), key=lambda item: item[0])
 
 
 def task_cases(lesions, tasks=None):
@@ -197,3 +250,40 @@ def uniform_coefficients(count, device):
 def support_box(trajectory, support_dates):
     """Region-prior box around the support scans only."""
     return mask_box(trajectory, support_dates)
+
+
+def save_lesion_list(path, lesions, **metadata):
+    """Write [(lesion_id, trajectory)] as JSON: the ids, their growth dates and
+    volumes, plus ``metadata`` (how the list was selected)."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    entries = [{"lesion_id": lesion_id, "growth_dates": lesion_dates(trajectory),
+                "growth_volumes_ml": [round(v, 4) for v in growth_volumes_ml(trajectory)]}
+               for lesion_id, trajectory in lesions]
+    with path.open("w", encoding="utf-8") as file:
+        json.dump({**metadata, "lesions": entries}, file, indent=2)
+
+
+def load_lesion_list(path):
+    """[(lesion_id, trajectory)] of a list written by save_lesion_list. The
+    stored growth dates become the trajectory's growth phase (allowed_dates),
+    so the set does not change if extract_growth_phase does; a mismatch with
+    the current growth phase is reported."""
+    from .mri_dataloader import MRI_Dataloader
+
+    with Path(path).open(encoding="utf-8") as file:
+        entries = json.load(file)["lesions"]
+    loader = MRI_Dataloader()
+    lesions = []
+    for entry in entries:
+        patient_id, label_id = entry["lesion_id"].rsplit("_", 1)
+        trajectory = loader.find_lesion_trajectory(patient_id, int(label_id))
+        if trajectory is None:
+            raise FileNotFoundError(f"{entry['lesion_id']} (from {path}) not found.")
+        trajectory.extract_growth_phase(trajectory.sizes)
+        if lesion_dates(trajectory) != entry["growth_dates"]:
+            print(f"Warning: {entry['lesion_id']}: growth phase now {lesion_dates(trajectory)}, "
+                  f"using the stored {entry['growth_dates']}.")
+        trajectory.allowed_dates = list(entry["growth_dates"])
+        lesions.append((entry["lesion_id"], trajectory))
+    return lesions

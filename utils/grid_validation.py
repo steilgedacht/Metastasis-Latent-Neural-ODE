@@ -21,7 +21,8 @@ contain no lesion. Ground-truth positives are always evaluated exactly.
 
 Coordinates, nearest-neighbour label sampling, Dice and the grid-point volume
 are identical to ``validation_arena.py`` at ``--resolution fine_resolution``.
-The fine ground truth of each (lesion, date) is computed once and cached
+The fine ground truth of each (lesion, date) is computed once (on the GPU,
+identical to scipy's order-0 map_coordinates used by the arena) and cached
 bit-packed (~0.4 MB per scan at 150^3), so later epochs only cost model calls.
 """
 
@@ -102,32 +103,10 @@ class HierarchicalGridEvaluator:
         (labels, time_point), affine = trj.load_labels_for_inr(
             selected_date=str(date), absolute_day_number=True, affine=True
         )
-        labels = np.asarray(labels, dtype=np.float32)
         voxel_center = (np.asarray(labels.shape, dtype=np.float64) - 1.0) / 2.0
         center_phys = affine[:3, :3] @ voxel_center + affine[:3, 3]
         inverse_affine = np.linalg.inv(affine)
-
-        # Sample one slab of `block` planes along axis 0 at a time
-        # (block * fine^2 points), i.e. one row of sectors.
-        axis = self.fine_axis.astype(np.float64)
-        grid_1, grid_2 = np.meshgrid(axis, axis, indexing="ij")
-        plane = np.stack((grid_1.ravel(), grid_2.ravel()), axis=1)
-        target = np.empty((self.fine, self.fine, self.fine), dtype=bool)
-        for start in range(0, self.fine, self.block):
-            slab_axis = axis[start:start + self.block]
-            xyz = np.concatenate(
-                (
-                    np.repeat(slab_axis, len(plane))[:, None],
-                    np.tile(plane, (len(slab_axis), 1)),
-                ),
-                axis=1,
-            )
-            physical = center_phys + xyz * 100.0
-            voxel = inverse_affine[:3, :3] @ physical.T + inverse_affine[:3, 3:4]
-            target[start:start + self.block] = (
-                map_coordinates(labels, voxel, order=0, mode="constant", cval=0.0)
-                > 0.5
-            ).reshape(len(slab_axis), self.fine, self.fine)
+        target = self._sample_labels(labels, center_phys, inverse_affine)
 
         target_sectors = target.reshape(
             self.coarse, self.block, self.coarse, self.block, self.coarse, self.block
@@ -140,6 +119,40 @@ class HierarchicalGridEvaluator:
         )
         self._targets[key] = cached
         return cached
+
+    def _sample_labels(self, labels, center_phys, inverse_affine):
+        """Nearest-neighbour label of every fine grid point, bool [F, F, F].
+
+        Same result as scipy.ndimage.map_coordinates(labels, voxel, order=0,
+        mode="constant", cval=0) at the arena's physical locations, computed in
+        float64 on ``self.device`` (the CPU version took ~1 min per scan at
+        500^3 while the GPU idled). Rounding: scipy's order-0 rounds half up
+        (floor(v + 0.5)); points whose rounded voxel lies outside the volume get 0.
+        """
+        device = torch.device(self.device)
+        f64 = dict(dtype=torch.float64, device=device)
+        labels_t = torch.as_tensor(np.asarray(labels) > 0.5, device=device)
+        shape = torch.tensor(labels_t.shape, device=device)
+        rotation = torch.as_tensor(inverse_affine[:3, :3], **f64)
+        axis = torch.as_tensor(self.fine_axis.astype(np.float64), **f64)
+        grid_1, grid_2 = torch.meshgrid(axis, axis, indexing="ij")
+        plane = torch.stack((grid_1.reshape(-1), grid_2.reshape(-1)), dim=1)  # [F^2, 2]
+        target = torch.empty((self.fine, self.fine, self.fine), dtype=torch.bool, device=device)
+        for start in range(0, self.fine, self.block):
+            slab_axis = axis[start:start + self.block]
+            xyz = torch.cat(
+                (slab_axis.repeat_interleave(len(plane))[:, None], plane.repeat(len(slab_axis), 1)),
+                dim=1,
+            )
+            # same operation order as the numpy version: physical first, then voxel
+            physical = torch.as_tensor(center_phys, **f64) + xyz * 100.0
+            voxel = physical @ rotation.T + torch.as_tensor(inverse_affine[:3, 3], **f64)
+            index = torch.floor(voxel + 0.5).long()
+            inside = ((index >= 0) & (index < shape)).all(dim=1)
+            index = torch.where(inside[:, None], index, torch.zeros_like(index))
+            values = labels_t[index[:, 0], index[:, 1], index[:, 2]] & inside
+            target[start:start + self.block] = values.reshape(len(slab_axis), self.fine, self.fine)
+        return target.cpu().numpy()
 
     # ------------------------------------------------------------------
     # Model queries

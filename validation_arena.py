@@ -16,6 +16,24 @@ sampled at the corresponding physical locations (via the scan affine), and
 LSTM probabilities are interpolated from the model's native grid to those
 same locations. Results are written per held-out scan to CSV.
 
+Patient-wise Neural ODE (train_ode_patientwise.py), --node-patientwise-run-id:
+one embedding per patient predicts all of its lesions, with time in days since
+the patient's first scan. Its validation is scored as in its training script
+(utils.dataloader_patient.PatientLesionCropValidationDataset), but on the same
+uniform grid: only the grid points in the box around the target lesion (+ the
+run's validation_crop_margin_mm) count, and points on other labelled lesions
+are left out. The embedding is the patient's, or the lesion's evaluation copy
+for the lesion_copy_cutoff protocol (the run's validation_protocol). The other
+models are scored on the whole cube, so its Dice is not exactly comparable.
+No contact sheets for it. New-lesion embedding tests: a new PATIENT embedding
+is fitted with the same fit as the NODE (combination of the trained patient
+rows, then the improved dense fit), on the lesion's support scans only, with
+time in days since the patient's first scan; the patient's other labelled
+lesions are neither lesion nor background in the fit and are not scored.
+Lesions of the run's training patients are skipped for it (every tracked
+lesion of a training patient was a training positive); the skipped lesions are
+logged as node_patientwise_embedding_skipped_lesions.
+
 Only the embedding tests, on a saved lesion list, with the Point-Mamba:
 
     python validation_arena.py --node-run-id <RUN_ID> --pmamba-run-id <RUN_ID> \
@@ -100,6 +118,7 @@ import mlflow
 import mlflow.artifacts
 import mlflow.pytorch
 from tqdm import tqdm
+import nibabel as nib
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -108,6 +127,13 @@ from mlflow.tracking import MlflowClient
 from scipy.ndimage import binary_dilation, map_coordinates
 
 from utils.dataloader import LesionDataset
+from utils.dataloader_patient import (
+    evaluation_embedding_id,
+    load_patient_index,
+    patient_first_date,
+    patient_wise_root,
+    training_embedding_id,
+)
 from utils.dataloader_lstm import LesionSequenceDataset
 from utils.loss_bce_dice import Loss_BCE_Dice
 from utils.model_inr import LesionINR
@@ -129,6 +155,7 @@ from utils.embedding_fit_dense import DenseSupport, calibrate_threshold, weighte
 from utils.new_lesion_fit import (
     EMBEDDING_MIN_LR,
     EMBEDDING_TASKS,
+    EXTERNAL_LESION_INDEX,
     global_lesion_id,
     load_lesion_list,
     NEW_LESION,
@@ -153,11 +180,26 @@ MODEL_CLASSES = {
     "lstm": (LesionLSTM, LesionLatentLSTM),
     "plstm": (PointLSTM,),
     "pmamba": (PointMamba,),
+    # Patient-wise Neural ODE (train_ode_patientwise.py): the same model classes
+    # as "node", so it is told apart only by its command-line flag.
+    "node_patientwise": (
+        model_neural_ode.NeuralODE_INR,
+        model_neural_ode_translation.NeuralODETranslationINR,
+    ),
 }
+# One embedding per patient (all its lesions at once), time in days since the
+# patient's first scan; scored in a crop around the target lesion, see
+# _load_patient_wise_target_volume.
+PATIENT_WISE_FAMILY = "node_patientwise"
+
+
+def _flag(family: str) -> str:
+    """Command-line spelling of a family name (node_patientwise -> node-patientwise)."""
+    return family.replace("_", "-")
 # Observation-conditioned point models (Point-LSTM and its Mamba variant):
 # same interface, so the same inference, embedding-test and plotting code.
 POINT_FAMILIES = ("plstm", "pmamba")
-EMBEDDING_SUPPORTED_FAMILIES = {"inr", "node", "lstm", *POINT_FAMILIES}
+EMBEDDING_SUPPORTED_FAMILIES = {"inr", "node", "lstm", *POINT_FAMILIES, PATIENT_WISE_FAMILY}
 # "last_scan" = dilation with rate 0, i.e. the last observed mask unchanged.
 BASELINE_NAMES = (
     "last_scan",
@@ -177,7 +219,7 @@ EMBEDDING_TRAJECTORY = NEW_LESION
 # Families fitted with --embedding-fit improved (dense crop target, threshold
 # calibration, candidate selection; see utils/embedding_fit_dense.py). The LSTM
 # keeps the arena fit (it fits whole grids, not points).
-IMPROVED_FIT_FAMILIES = ("inr", "node")
+IMPROVED_FIT_FAMILIES = ("inr", "node", PATIENT_WISE_FAMILY)
 VALIDATION_CACHE_DIR = (
     Path(__file__).resolve().parent / "cache" / "validation_arena"
 )
@@ -226,6 +268,8 @@ class TargetVolume:
     time_point: float
     center_phys: np.ndarray
     inverse_affine: np.ndarray
+    # Voxels that are scored (None = all); used by the patient-wise model.
+    evaluate: np.ndarray | None = None
 
 
 @dataclass
@@ -295,7 +339,7 @@ def _load_model(
         if len(candidates) != 1:
             raise ValueError(
                 f"Run {run_id} has {len(candidates)} MLflow model artifacts. "
-                f"Specify --{family}-artifact explicitly. Found: {candidates}"
+                f"Specify --{_flag(family)}-artifact explicitly. Found: {candidates}"
             )
         model_path = candidates[0]
 
@@ -535,13 +579,114 @@ def _seed_embedding_fit(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
-def _coordinates_and_labels(
+def _patient_wise_settings(loaded: LoadedModel) -> tuple[str, str, float]:
+    """(validation protocol, prepared data root, crop margin in mm) of a
+    patient-wise run, as train_ode_patientwise.py used them. Runs from before
+    the protocols existed trained on the "lesion" data."""
+    protocol = loaded.params.get("validation_protocol", "lesion")
+    margin_mm = float(loaded.params.get("validation_crop_margin_mm", 10.0))
+    return protocol, patient_wise_root(protocol), margin_mm
+
+
+def _patient_time_origin(trajectory: Any, root: str) -> datetime.date:
+    """Time origin of the patient-wise model: the patient's first scan. From
+    the prepared index if the patient is in it (as in training), else (new
+    patients, e.g. PROTEAS) the first scan folder of the patient; the two agree
+    for every prepared patient."""
+    if trajectory.patient_id in load_patient_index(root):
+        return patient_first_date(trajectory.patient_id, root).date()
+    folder = Path(trajectory.path).parent
+    scans = sorted(
+        path.name for path in folder.iterdir() if (path / "trajectory.nii.gz").is_file()
+    )
+    if not scans:
+        raise FileNotFoundError(f"No scans of {trajectory.patient_id} in {folder}.")
+    return datetime.date.fromisoformat(scans[0])
+
+
+def _patient_wise_training_patients(loaded: LoadedModel) -> set[str]:
+    """Patients whose prepared files the run trained on: the patients of its
+    selected lesions (train_ode_patientwise.py). Every tracked lesion of them
+    was a training positive, so none of them is a new lesion for this model."""
+    return {
+        trajectory.patient_id
+        for trajectory in _selected_trajectories(MRI_Dataloader(), loaded.params).values()
+    }
+
+
+def _patient_wise_basis(loaded: LoadedModel) -> torch.Tensor:
+    """Trained embedding rows of a patient-wise run: its training patients and,
+    for lesion_copy_cutoff, their evaluation copies (as PatientDataset)."""
+    _, root, _ = _patient_wise_settings(loaded)
+    patients = _patient_wise_training_patients(loaded)
+    index = load_patient_index(root)
+    files = patients | {
+        file_id for file_id, entry in index.items()
+        if entry.get("copy_of_lesion") is not None and entry.get("source_patient_id") in patients
+    }
+    return torch.tensor(sorted({training_embedding_id(f, root) for f in files}), dtype=torch.long)
+
+
+def _load_patient_wise_target_volume(
+    case: EvaluationCase, root: str, crop_margin_mm: float
+) -> TargetVolume:
+    """Target of the patient-wise model, scored like
+    utils.dataloader_patient.PatientLesionCropValidationDataset (the
+    validation of train_ode_patientwise.py), on the arena grid:
+
+    - time = days since the patient's first scan (not the lesion's);
+    - only grid points in the box around the target lesion (+ crop_margin_mm)
+      are scored; if the lesion is absent on the target scan, the box around
+      its union over all scans;
+    - points on voxels of other labelled lesions are not scored, as the model
+      predicts all of the patient's lesions at once.
+    """
+    trajectory = case.trajectory
+    folder = Path(trajectory.path).parent
+    image = nib.load(str(folder / case.target_date / "trajectory.nii.gz"))
+    affine = image.affine
+    volume = np.asarray(image.dataobj)
+    target = volume == trajectory.label_id
+    roi = np.argwhere(target)
+    if len(roi) == 0:
+        union = np.zeros(volume.shape, bool)
+        for date in trajectory.dates:
+            union |= np.asarray(
+                nib.load(str(folder / str(date) / "trajectory.nii.gz")).dataobj
+            ) == trajectory.label_id
+        roi = np.argwhere(union)
+    if len(roi) == 0:
+        raise ValueError(f"Lesion {case.lesion_id} is absent from all scans.")
+
+    spacing = np.linalg.norm(affine[:3, :3], axis=0)
+    pad = np.ceil(crop_margin_mm / spacing).astype(np.int64)
+    start = np.maximum(roi.min(0) - pad, 0)
+    stop = np.minimum(roi.max(0) + pad + 1, volume.shape)
+    crop = tuple(slice(int(a), int(b)) for a, b in zip(start, stop))
+    evaluate = np.zeros(volume.shape, dtype=np.uint8)
+    evaluate[crop] = (volume[crop] == 0) | target[crop]
+
+    voxel_center = (np.asarray(volume.shape, dtype=np.float64) - 1.0) / 2.0
+    days = (
+        datetime.date.fromisoformat(case.target_date) - _patient_time_origin(trajectory, root)
+    ).days
+    return TargetVolume(
+        labels=target.astype(np.float32),
+        time_point=float(days),
+        center_phys=affine[:3, :3] @ voxel_center + affine[:3, 3],
+        inverse_affine=np.linalg.inv(affine),
+        evaluate=evaluate,
+    )
+
+
+def _grid_points(
     target_volume: TargetVolume,
     start: int,
     end: int,
     resolution: int,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Create one uniform-cube coordinate chunk and sample its binary target."""
+    """One chunk of the uniform cube: model xyz and the voxel coordinates of
+    the same physical points in the target volume."""
     flat_indices = np.arange(start, end, dtype=np.int64)
     plane_size = resolution * resolution
     index_0 = flat_indices // plane_size
@@ -562,6 +707,17 @@ def _coordinates_and_labels(
         target_volume.inverse_affine[:3, :3] @ physical_coords.T
         + target_volume.inverse_affine[:3, 3:4]
     )
+    return xyz, voxel_coords
+
+
+def _coordinates_and_labels(
+    target_volume: TargetVolume,
+    start: int,
+    end: int,
+    resolution: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Create one uniform-cube coordinate chunk and sample its binary target."""
+    xyz, voxel_coords = _grid_points(target_volume, start, end, resolution)
     target = map_coordinates(
         target_volume.labels,
         voxel_coords,
@@ -707,10 +863,11 @@ def _cached_case_sums(
     infer: Callable[
         [TargetVolume], tuple[np.ndarray, np.ndarray]
     ],
+    load_target: Callable[[EvaluationCase], TargetVolume] = _load_target_volume,
 ) -> dict[str, float]:
     masks = _load_cached_masks(path, point_count)
     if masks is None:
-        target_volume = _load_target_volume(case)
+        target_volume = load_target(case)
         masks = infer(target_volume)
         _save_cached_masks(path, point_count, *masks)
 
@@ -766,6 +923,8 @@ def _embedding_cache_path(
             "trajectory": lesion_id,
             "trajectory_dates": trajectory_dates,
             "protocol": NEW_LESION_PROTOCOL,
+            # support without the other lesions, time since the patient's first scan
+            **({"patient_wise_fit": "v1"} if loaded.family == PATIENT_WISE_FAMILY else {}),
             "device": str(device),
             "loss": _embedding_fit_loss_key(),
         },
@@ -1024,6 +1183,67 @@ def _infer_continuous_model(
                 probabilities = torch.sigmoid(logits).cpu().numpy()
                 predictions[start:end] = probabilities >= threshold
                 target_mask[start:end] = chunk_targets
+    finally:
+        if hook is not None:
+            hook.remove()
+    return predictions, target_mask
+
+
+def _infer_patient_wise(
+    loaded: LoadedModel,
+    target_volume: TargetVolume,
+    embedding_id: int,
+    resolution: int,
+    chunk_size: int,
+    device: torch.device,
+    embedding_override: torch.Tensor | None = None,
+    threshold: float = 0.5,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Patient-wise model on the uniform grid. Points outside the scored region
+    (target_volume.evaluate) are False in both masks, so they add nothing to
+    the Dice or the volumes; the model runs only on the scored points.
+    ``embedding_override``: a fitted embedding (new-lesion tests)."""
+    if target_volume.evaluate is None:
+        raise ValueError("The patient-wise model needs a target with a scored region.")
+    count = resolution**3
+    predictions = np.zeros(count, dtype=bool)
+    target_mask = np.zeros(count, dtype=bool)
+    embedding_tensor = torch.tensor([embedding_id], dtype=torch.long, device=device)
+    hook = (
+        _embedding_override(loaded.model, embedding_override)
+        if embedding_override is not None
+        else None
+    )
+    try:
+        with torch.inference_mode():
+            for start in _print_progress(
+                range(0, count, chunk_size),
+                f"{loaded.family} {target_volume.time_point:g}d grid",
+                "chunks",
+            ):
+                end = min(start + chunk_size, count)
+                xyz, voxel_coords = _grid_points(target_volume, start, end, resolution)
+                scored = map_coordinates(
+                    target_volume.evaluate, voxel_coords, order=0, mode="constant", cval=0
+                ) > 0
+                if not scored.any():
+                    continue
+                chunk_targets = map_coordinates(
+                    target_volume.labels, voxel_coords, order=0, mode="constant", cval=0.0
+                ) > 0.5
+                coords = np.concatenate(
+                    (
+                        xyz[scored],
+                        np.full((int(scored.sum()), 1), target_volume.time_point, dtype=np.float32),
+                    ),
+                    axis=1,
+                )
+                coords_tensor = torch.from_numpy(coords).unsqueeze(0).to(device)
+                logits = loaded.model(coords_tensor, embedding_tensor).reshape(-1)
+                chunk_predictions = np.zeros(end - start, dtype=bool)
+                chunk_predictions[scored] = torch.sigmoid(logits).cpu().numpy() >= threshold
+                predictions[start:end] = chunk_predictions
+                target_mask[start:end] = chunk_targets & scored
     finally:
         if hook is not None:
             hook.remove()
@@ -1572,6 +1792,41 @@ def _support_scan(dataset: LesionDataset, trajectory: Any, date: str) -> dict[st
     return scan
 
 
+def _patient_wise_support_scan(
+    dataset: LesionDataset, trajectory: Any, date: str, root: str
+) -> dict[str, Any]:
+    """Support scan of the patient-wise model in LesionDataset.load_scan's
+    format (for sample_from_scan): time in days since the patient's first
+    scan; the patient's other labelled lesions are never sampled. They are
+    marked 0.75 in ``labels``: no positive (pos_coords is the target only),
+    no border (removed) and no background (sample_from_scan draws background
+    where labels <= 0.5)."""
+    key = (trajectory.path, trajectory.label_id, date, dataset.dialation_iterations, "patient-wise")
+    with _SUPPORT_SCAN_LOCK:
+        if key in _SUPPORT_SCAN_CACHE:
+            _SUPPORT_SCAN_CACHE.move_to_end(key)
+            return _SUPPORT_SCAN_CACHE[key]
+    image = nib.load(str(Path(trajectory.path).parent / date / "trajectory.nii.gz"))
+    volume = np.asarray(image.dataobj)
+    target = volume == trajectory.label_id
+    other = (volume != 0) & ~target
+    border = binary_dilation(target, iterations=dataset.dialation_iterations) & ~target & ~other
+    scan = {
+        "labels": np.where(target, 1.0, np.where(other, 0.75, 0.0)).astype(np.float32),
+        "time_point": float(
+            (datetime.date.fromisoformat(date) - _patient_time_origin(trajectory, root)).days
+        ),
+        "affine": image.affine,
+        "pos_coords": np.argwhere(target),
+        "border_samples_coords": np.argwhere(border),
+    }
+    with _SUPPORT_SCAN_LOCK:
+        _SUPPORT_SCAN_CACHE[key] = scan
+        while len(_SUPPORT_SCAN_CACHE) > _SUPPORT_SCAN_CACHE_SIZE:
+            _SUPPORT_SCAN_CACHE.popitem(last=False)
+    return scan
+
+
 def _prepare_continuous_support(
     loaded: LoadedModel,
     case: EvaluationCase,
@@ -1583,12 +1838,16 @@ def _prepare_continuous_support(
     # case's trajectory, never from another validation patient. Same random
     # draws as LesionDataset.prepare_data, only the scans are cached.
     dataset = _support_dataset(loaded)
+    root = _patient_wise_settings(loaded)[1] if loaded.family == PATIENT_WISE_FAMILY else None
     samples = []
     for _ in range(samples_per_epoch):
         date = random.choice(case.history_dates)
-        coords, labels = dataset.sample_from_scan(
-            _support_scan(dataset, case.trajectory, date)
+        scan = (
+            _patient_wise_support_scan(dataset, case.trajectory, date, root)
+            if root is not None
+            else _support_scan(dataset, case.trajectory, date)
         )
+        coords, labels = dataset.sample_from_scan(scan)
         samples.append(
             (
                 torch.as_tensor(coords, dtype=torch.float32),
@@ -1869,9 +2128,15 @@ def _parse_args() -> argparse.Namespace:
         )
     )
     for family in MODEL_CLASSES:
-        parser.add_argument(f"--{family}-run-id", help=f"MLflow {family} run ID")
         parser.add_argument(
-            f"--{family}-artifact",
+            f"--{_flag(family)}-run-id",
+            help=(
+                "MLflow run ID of a patient-wise Neural ODE (train_ode_patientwise.py)"
+                if family == PATIENT_WISE_FAMILY else f"MLflow {family} run ID"
+            ),
+        )
+        parser.add_argument(
+            f"--{_flag(family)}-artifact",
             help=f"Model artifact path in the {family} run (auto-detected if omitted)",
         )
     parser.add_argument(
@@ -2112,7 +2377,7 @@ def _parse_args() -> argparse.Namespace:
     if not any(getattr(args, f"{family}_run_id") for family in MODEL_CLASSES):
         parser.error(
             "Provide at least one of "
-            + ", ".join(f"--{family}-run-id" for family in MODEL_CLASSES)
+            + ", ".join(f"--{_flag(family)}-run-id" for family in MODEL_CLASSES)
             + "."
         )
     if args.resolution < 2:
@@ -2361,8 +2626,27 @@ def main() -> None:
                 } if args.embedding_fit == "improved" else {}),
             }
         )
+    patient_wise_patients: dict[str, set[str]] = {}
+
+    def patient_wise_seen(target: LoadedModel, info: dict[str, Any]) -> bool:
+        """True if ``target`` is patient-wise and trained on the lesion's
+        patient: all tracked lesions of its training patients were training
+        positives, so such a lesion is no new lesion for it (skipped)."""
+        if target.family != PATIENT_WISE_FAMILY:
+            return False
+        if target.run_id not in patient_wise_patients:
+            patient_wise_patients[target.run_id] = _patient_wise_training_patients(target)
+        return info["trajectory"].patient_id in patient_wise_patients[target.run_id]
+
     for loaded in models:
         validation_params[f"{loaded.family}_run_id"] = loaded.run_id
+        if loaded.family == PATIENT_WISE_FAMILY:
+            protocol, _, margin_mm = _patient_wise_settings(loaded)
+            validation_params[f"{loaded.family}_validation_protocol"] = protocol
+            validation_params[f"{loaded.family}_crop_margin_mm"] = f"{margin_mm:g}"
+            if embedding_cases and not args.skip_embedding_test:
+                seen = sorted({info["lesion_id"] for info in embedding_cases if patient_wise_seen(loaded, info)})
+                validation_params[f"{loaded.family}_embedding_skipped_lesions"] = ",".join(seen) or "none"
     mlflow.log_params(validation_params)
     logged_params = set(validation_params)
 
@@ -2405,6 +2689,7 @@ def main() -> None:
         infer: Callable[[TargetVolume], tuple[np.ndarray, np.ndarray]],
         growth_rate: float | None = None,
         inference_key: str | None = None,
+        load_target: Callable[[EvaluationCase], TargetVolume] = _load_target_volume,
     ) -> dict[str, float]:
         cache_path = _prediction_cache_path(
             run_id,
@@ -2423,13 +2708,16 @@ def main() -> None:
             ),
         )
         return _cached_case_sums(
-            cache_path, case, args.resolution**3, infer
+            cache_path, case, args.resolution**3, infer, load_target
         )
 
     def model_index(target: LoadedModel, info: dict[str, Any]) -> int:
         """Embedding row of the lesion in ``target``'s table; lesions of patients
         added after training (id beyond the table) use row 0 (the fitted
-        embedding replaces the row's output anyway)."""
+        embedding replaces the row's output anyway). The patient-wise model is
+        indexed by patient, so a new lesion always gets the external row."""
+        if target.family == PATIENT_WISE_FAMILY:
+            return EXTERNAL_LESION_INDEX
         try:
             rows = _embedding_module(target.model).num_embeddings
         except TypeError:  # no embedding table (e.g. a Point-LSTM without lesion embedding)
@@ -2455,16 +2743,25 @@ def main() -> None:
         best such Dice is used. Held-out scans are never looked at."""
         lesion_id, trajectory = info["lesion_id"], info["trajectory"]
         idx = model_index(target, info)
-        training_ids = training_lesion_ids(
-            int(_literal_param(target.params, "lesion_trajectories_with_more_than_n_scans", 6)),
-            bool(_literal_param(target.params, "use_only_growing_lesions", True)),
-        )
-        if trajectory.patient_id in patient_to_idx and global_lesion_id(trajectory, patient_to_idx) in training_ids:
-            raise ValueError(
-                f"{lesion_id} is a training lesion of {target.run_id}; "
-                "the embedding test needs an unseen lesion."
+        if target.family == PATIENT_WISE_FAMILY:
+            if patient_wise_seen(target, info):
+                raise ValueError(
+                    f"{lesion_id}: its patient is a training patient of {target.run_id}; "
+                    "the embedding test needs an unseen lesion."
+                )
+            # the trained patient rows (and evaluation copies), no row to exclude
+            basis = _patient_wise_basis(target)
+        else:
+            training_ids = training_lesion_ids(
+                int(_literal_param(target.params, "lesion_trajectories_with_more_than_n_scans", 6)),
+                bool(_literal_param(target.params, "use_only_growing_lesions", True)),
             )
-        basis = basis_rows(target.model, _embedding_module(target.model), training_ids, exclude_id=idx)
+            if trajectory.patient_id in patient_to_idx and global_lesion_id(trajectory, patient_to_idx) in training_ids:
+                raise ValueError(
+                    f"{lesion_id} is a training lesion of {target.run_id}; "
+                    "the embedding test needs an unseen lesion."
+                )
+            basis = basis_rows(target.model, _embedding_module(target.model), training_ids, exclude_id=idx)
         # Region prior (INR/NODE): box from the support scans only, restored afterwards.
         region_prior = getattr(target.model, "region_prior", None)
         saved_box = region_prior.get_box(idx) if region_prior is not None else None
@@ -2503,7 +2800,13 @@ def main() -> None:
             cached = _load_improved_embedding(path, device)
             if cached is not None:
                 return cached
-            dense = DenseSupport(trajectory, info["support"], args.embedding_dense_margin_mm, device)
+            dense = DenseSupport(
+                trajectory, info["support"], args.embedding_dense_margin_mm, device,
+                time_origin=(
+                    _patient_time_origin(trajectory, _patient_wise_settings(target)[1])
+                    if target.family == PATIENT_WISE_FAMILY else None
+                ),
+            )
             _seed_embedding_fit(args.embedding_seed)
             main_embedding, combination = _fit_embedding(
                 target, fit_case, 0, None,
@@ -2545,14 +2848,15 @@ def main() -> None:
         each on its own copy of the model (fits change the embedding layer's
         output and the region-prior box, so they must not share one model).
         The evaluation afterwards loads them from the embedding cache."""
-        if args.embedding_workers <= 1 or loaded.family not in ("inr", "node"):
+        if args.embedding_workers <= 1 or loaded.family not in ("inr", "node", PATIENT_WISE_FAMILY):
             return
         cache_path = (
             _improved_embedding_cache_path if args.embedding_fit == "improved" else _embedding_cache_path
         )
         pending = [
             info for info in embedding_cases
-            if not cache_path(
+            if not patient_wise_seen(loaded, info)
+            and not cache_path(
                 loaded, args, info["lesion_id"], info["support"], device, long_horizon(info)
             ).is_file()
         ]
@@ -2563,6 +2867,9 @@ def main() -> None:
             int(_literal_param(loaded.params, "lesion_trajectories_with_more_than_n_scans", 6)),
             bool(_literal_param(loaded.params, "use_only_growing_lesions", True)),
         )
+        if loaded.family == PATIENT_WISE_FAMILY:
+            for info in pending:  # prepared-index lookups before the threads start
+                _patient_time_origin(info["trajectory"], _patient_wise_settings(loaded)[1])
         copies: queue.Queue = queue.Queue()
         for _ in range(workers):
             copies.put(LoadedModel(loaded.family, loaded.run_id, copy.deepcopy(loaded.model), loaded.params))
@@ -2587,6 +2894,10 @@ def main() -> None:
         """Score one (task, lesion) case: fit (or load) the embedding on the
         support scans and evaluate the evaluation scans."""
         lesion_id, trajectory = info["lesion_id"], info["trajectory"]
+        if patient_wise_seen(loaded, info):
+            print(f"Skipping {loaded.family} {info['split']} {lesion_id}: its patient is a "
+                  f"training patient of {loaded.run_id[:8]} (all its lesions were trained on).")
+            return
         idx = model_index(loaded, info)
         support, targets = info["support"], info["heldout_dates"]
         tag = f"{info['split']}_{lesion_id}"
@@ -2662,12 +2973,26 @@ def main() -> None:
                     region_prior.set_box(idx, box)
             for date in targets:
                 case = _embedding_case(info, date)
+                load_target = _load_target_volume
+                inference_key = fitted_embedding_key
                 if loaded.family == "lstm":
                     infer = lambda target_volume, case=case: _infer_lstm(
                         loaded, case, target_volume, 0, lstm_dataset,
                         args.resolution, args.chunk_size, device,
                         embedding_override=fitted_embedding,
                     )
+                elif loaded.family == PATIENT_WISE_FAMILY:
+                    protocol, root, margin_mm = _patient_wise_settings(loaded)
+                    infer = lambda target_volume: _infer_patient_wise(
+                        loaded, target_volume, idx, args.resolution,
+                        args.chunk_size, device,
+                        embedding_override=fitted_embedding,
+                        threshold=threshold,
+                    )
+                    load_target = lambda case, root=root, margin_mm=margin_mm: (
+                        _load_patient_wise_target_volume(case, root, margin_mm)
+                    )
+                    inference_key += f":patient-wise-v1:crop{margin_mm:g}mm"
                 else:
                     infer = lambda target_volume: _infer_continuous_model(
                         loaded, target_volume, idx, args.resolution,
@@ -2677,10 +3002,10 @@ def main() -> None:
                     )
                 sums = cached_result(
                     f"{loaded.family}_embedding", loaded.run_id, case, infer,
-                    inference_key=fitted_embedding_key,
+                    inference_key=inference_key, load_target=load_target,
                 )
                 record_result(f"{loaded.family}_embedding", loaded.run_id, case, sums)
-            if args.plot_contact_sheets:
+            if args.plot_contact_sheets and loaded.family != PATIENT_WISE_FAMILY:
                 output_path = contact_dir / f"{loaded.family}_embedding_{tag}.png"
                 try:
                     if loaded.family == "lstm":
@@ -2708,7 +3033,12 @@ def main() -> None:
     total_targets = 0
     for loaded in models:
         total_targets += len(cases)
-        if not args.skip_embedding_test and loaded.family in EMBEDDING_SUPPORTED_FAMILIES:
+        if not args.skip_embedding_test and loaded.family == PATIENT_WISE_FAMILY:
+            total_targets += sum(
+                len(info["heldout_dates"]) for info in embedding_cases
+                if not patient_wise_seen(loaded, info)
+            )
+        elif not args.skip_embedding_test and loaded.family in EMBEDDING_SUPPORTED_FAMILIES:
             total_targets += embedding_targets[
                 "from_history" if loaded.family in POINT_FAMILIES else "fitted"
             ]
@@ -2728,6 +3058,27 @@ def main() -> None:
             f"Evaluating {loaded.family} ({loaded.run_id[:8]})",
             "targets",
         ):
+            if loaded.family == PATIENT_WISE_FAMILY:
+                protocol, root, margin_mm = _patient_wise_settings(loaded)
+                embedding_id = evaluation_embedding_id(
+                    case.trajectory.patient_id, case.trajectory.label_id, root, patient_to_idx
+                )
+                sums = cached_result(
+                    loaded.family,
+                    loaded.run_id,
+                    case,
+                    lambda target_volume: _infer_patient_wise(
+                        loaded, target_volume, embedding_id,
+                        args.resolution, args.chunk_size, device,
+                    ),
+                    # the scored region and time origin are part of the key
+                    inference_key=f"patient-wise-v1:{protocol}:crop{margin_mm:g}mm",
+                    load_target=lambda case: _load_patient_wise_target_volume(
+                        case, root, margin_mm
+                    ),
+                )
+                record_result(loaded.family, loaded.run_id, case, sums)
+                continue
             if loaded.family == "lstm":
                 infer = lambda target_volume: _infer_lstm(
                     loaded,
@@ -2773,7 +3124,9 @@ def main() -> None:
 
             record_result(loaded.family, loaded.run_id, case, sums)
 
-        if args.plot_contact_sheets:
+        if args.plot_contact_sheets and loaded.family == PATIENT_WISE_FAMILY:
+            print(f"No contact sheets for {loaded.family}: not supported.")
+        elif args.plot_contact_sheets:
             plotted_lesions = set()
             normal_plot_count = 0
             contact_sheet_dir = contact_dir
