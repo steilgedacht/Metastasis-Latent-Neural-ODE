@@ -1,18 +1,20 @@
 """Close-up grid of lesion predictions for the paper.
 
-Six lesions, each a block of 6 rows x 6 columns. Rows are the models: three
-dilation baselines (copy last scan, global rate, lesion rate) and three deep
-learning models (INR, Point-LSTM, Neural ODE). Columns are the representative
-timepoints of plot_main_page.py. Red contour: label, green contour: prediction,
-both on the lesion's axial slice, cropped around the lesion. The gold frame marks
-the interpolation scan.
+Three lesions, each a block of 7 rows x 3 columns. Rows are the models: three
+dilation baselines (copy last scan, global rate, lesion rate) and four deep
+learning models (INR, Point-LSTM, Point-Mamba, Neural ODE). Columns are three
+timepoints: the first scan, one context scan picked by size change (as in
+plot_main_page.py) and the last (extrapolation) scan. The interpolation scan and
+earlier extrapolation scans are left out. Red contour: label, green contour: prediction,
+both on the lesion's axial slice, cropped around the lesion. The dashed gold frame
+marks the extrapolation scan.
 
 Only 2D slices at the label dates are inferred (not the 3D timeline), and the
 per-lesion results are cached next to the output, so re-plotting is cheap:
 
-    python experiments/11_paper/plot_close_up_grid.py                 # uses cache
-    python experiments/11_paper/plot_close_up_grid.py --recompute     # ignore cache
-    python experiments/11_paper/plot_close_up_grid.py --lesions YG_0Y74OO0HCJZA_lesion_1
+    python experiments/11_paper/close_up_grid/plot_close_up_grid.py              # uses cache
+    python experiments/11_paper/close_up_grid/plot_close_up_grid.py --recompute  # ignore cache
+    python experiments/11_paper/close_up_grid/plot_close_up_grid.py --lesions YG_0Y74OO0HCJZA_lesion_1
 """
 
 import argparse
@@ -34,6 +36,9 @@ from mlflow.tracking import MlflowClient
 import numpy as np
 import torch
 
+# plot_main_page.py lives in the parent directory (experiments/11_paper).
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 # plot_main_page registers the Roboto font, puts the project root on sys.path,
 # and provides the model, label and MRI helpers reused below.
 import plot_main_page as main_plot
@@ -46,26 +51,40 @@ from utils.dataloader_point_lstm import (
     training_dates,
 )
 from utils.model_last_scan import calculate_lesion_growth_rate_mm, dilate_mm
+from utils.model_point_mamba import PointMamba
 
 
-CACHE_VERSION = 3  # 3: last-day-copy row back; 2: first-scan dilation, extrapolation flags
-N_LESIONS = 6
-N_COLUMNS = 6
+CACHE_VERSION = 6  # 6: 3 columns, no interpolation scan; 5: 5: Point-Mamba row, 4 columns with only the last evaluation scan; 4: 4: dilation from the last scan; 3: last-day-copy row back; 2: first-scan dilation, extrapolation flags
+N_LESIONS = 3
+DEFAULT_LESIONS = (
+    "YG_NRSFSRTTONBY_lesion_3",
+    "YG_R4Z3IXHG01L2_lesion_1",
+    "YG_DFS01ZHF1G5R_lesion_2",
+)
+N_COLUMNS = 3
 LESIONS_PER_ROW = 3
+CELL_HEIGHT_RATIO = 0.68  # cell height / width: crops the close-ups vertically
+# Hand-picked middle column (day since the first scan) per lesion; other lesions
+# use the size-change rule of _panel_indices.
+MIDDLE_DAY_OVERRIDES = {
+    "YG_R4Z3IXHG01L2_lesion_1": 781,  # instead of 340
+}
+DEFAULT_PMAMBA_RUN_ID = "61a0671bc2b94ceca8ae40ee315bf2da"  # Point-Mamba + SDF prior (configs/07_mamba)
 BATCH_SIZE = 8192
 VALIDATION_EXPERIMENT = "Uniform Grid Validation"
 GLOBAL_RATE_PARAM = "dilation_global_growth_rate_mm_per_day"
 OUTPUT_PATH = main_plot.PROJECT_ROOT / "experiments/11_paper/close_up_grid/close_up_grid.png"
 
 # Row order of the predictions array and of the figure, top to bottom.
-ROW_KEYS = ("dilation_global", "copy", "dilation_lesion", "inr", "plstm", "node")
+ROW_KEYS = ("dilation_global", "copy", "dilation_lesion", "inr", "plstm", "pmamba", "node")
 ROW_LABELS = (
-    "Global Dilation Model",
-    "Last-day-copy Model",
-    "Lesion-specific Dilation Model",
+    "Global\nDilation\nModel",
+    "Last-day-copy\nModel",
+    "Lesion-specific\nDilation\nModel",
     "INR",
-    "Latent LSTM",  # paper name; the row is computed by the Point-LSTM run (DEFAULT_PLSTM_RUN_ID)
-    "Latent Neural ODE",
+    "Latent\nLSTM",  # paper name; the row is computed by the Point-LSTM run (DEFAULT_PLSTM_RUN_ID)
+    "Latent\nMamba",  # Point-Mamba run (DEFAULT_PMAMBA_RUN_ID)
+    "Latent\nNeural ODE",
 )
 
 
@@ -78,15 +97,17 @@ def _arguments():
     parser.add_argument("--inr-model-artifact", default="lesion_inr_model")
     parser.add_argument("--plstm-run-id", default=main_plot.DEFAULT_PLSTM_RUN_ID)
     parser.add_argument("--plstm-model-artifact", default="point_lstm_model")
+    parser.add_argument("--pmamba-run-id", default=DEFAULT_PMAMBA_RUN_ID)
+    parser.add_argument("--pmamba-model-artifact", default="point_mamba_model")
     parser.add_argument(
         "--validation-run-id",
         help=f"'{VALIDATION_EXPERIMENT}' run that logged the global dilation rate "
              "(default: the newest run that has it).",
     )
     parser.add_argument(
-        "--lesions", nargs="+",
-        help="Lesion names such as YG_0Y74OO0HCJZA_lesion_1 (default: the first "
-             f"{N_LESIONS} validation samples, as in plot_main_page.py).",
+        "--lesions", nargs="+", default=list(DEFAULT_LESIONS),
+        help="Lesion names such as YG_0Y74OO0HCJZA_lesion_1 (default: "
+             f"{', '.join(DEFAULT_LESIONS)}).",
     )
     parser.add_argument("--recompute", action="store_true", help="Ignore cached predictions.")
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
@@ -140,13 +161,18 @@ def _load_models(args, device):
     if not isinstance(inr, main_plot.LesionINR):
         raise TypeError(f"Expected LesionINR, got {type(inr).__name__}.")
     plstm = load_model(f"runs:/{args.plstm_run_id}/{args.plstm_model_artifact}", map_location=device)
-    if not isinstance(plstm, main_plot.PointLSTM):
+    if not isinstance(plstm, main_plot.PointLSTM) or isinstance(plstm, PointMamba):
         raise TypeError(f"Expected PointLSTM, got {type(plstm).__name__}.")
     plstm.ring_mm = main_plot._point_lstm_ring_mm(args.tracking_uri, args.plstm_run_id)
+    pmamba = load_model(f"runs:/{args.pmamba_run_id}/{args.pmamba_model_artifact}", map_location=device)
+    if not isinstance(pmamba, PointMamba):
+        raise TypeError(f"Expected PointMamba, got {type(pmamba).__name__}.")
+    pmamba.ring_mm = main_plot._point_lstm_ring_mm(args.tracking_uri, args.pmamba_run_id)
     return {
         "node": node.to(device).eval(),
         "inr": inr.to(device).eval(),
         "plstm": plstm.to(device).eval(),
+        "pmamba": pmamba.to(device).eval(),
     }
 
 
@@ -187,7 +213,7 @@ def _inr_slices(model, patient_idx, days, slice_xyz, slice_shape, device):
 
 
 def _point_lstm_slices(model, trajectory, patient_idx, days, slice_xyz, slice_shape, device):
-    """Same history rule as the Point-LSTM volume in plot_main_page.py: the training
+    """Point-LSTM and Point-Mamba (same interface). Same history rule as the Point-LSTM volume in plot_main_page.py: the training
     scans before each day, held-out scans are never used."""
     scan_cache = ScanCache(sdf_clip_mm=model.sdf_clip_mm)
     known = [str(d) for d in training_dates(trajectory, load_validation_samples())]
@@ -228,14 +254,16 @@ def _last_scan_copy_slices(labels, dates, training, training_days, panel_days, l
     return slices
 
 
-def _first_scan_dilation_slices(labels, affine, dates, training, training_days, panel_days,
-                                lesion_z, growth_rate):
-    """First training scan, grown by growth_rate * days since it (the "_first"
-    dilation baselines of validation_arena.py)."""
-    base = np.asarray(labels[dates.index(training[0])]) > 0.5
+def _last_scan_dilation_slices(labels, affine, dates, training, training_days, panel_days,
+                               lesion_z, growth_rate):
+    """Last training scan before each day, grown by growth_rate * days since it
+    (the dilation baselines of validation_arena.py)."""
     slices = []
     for day in panel_days:
-        elapsed = max(0.0, float(day) - training_days[0])
+        earlier = [i for i, d in enumerate(training_days) if d < day - 0.5]
+        anchor = earlier[-1] if earlier else 0
+        base = np.asarray(labels[dates.index(training[anchor])]) > 0.5
+        elapsed = max(0.0, float(day) - training_days[anchor])
         grown = dilate_mm(base, affine, elapsed * growth_rate)
         slices.append(grown[:, :, lesion_z])
     return slices
@@ -252,6 +280,25 @@ def _pad_to_slice(masks, box, slice_shape):
     return padded
 
 
+def _panel_indices(dates, label_radii_mm, interpolation_date, held_out,
+                   label_days=None, middle_day=None):
+    """N_COLUMNS scans: the first, the last (the extrapolation scan shown) and context
+    scans picked by size change as in plot_main_page.py. The interpolation scan and
+    earlier held-out scans are skipped."""
+    last = len(dates) - 1
+    candidates = [
+        i for i, d in enumerate(dates)
+        if i == last or (d not in held_out and d != interpolation_date)
+    ]
+    sizes = main_plot._volume_from_radius_mm(np.asarray(label_radii_mm, dtype=float)[candidates])
+    if middle_day is not None and N_COLUMNS == 3:
+        inner = candidates[1:-1]
+        middle = min(inner, key=lambda i: abs(float(label_days[i]) - middle_day))
+        return np.asarray([candidates[0], middle, last], dtype=int)
+    picked = main_plot._representative_label_indices(sizes, None, max_labels=N_COLUMNS)
+    return np.asarray(candidates, dtype=int)[picked]
+
+
 def _lesion_closeups(trajectory, dataloader, models, global_rate, validation, device):
     """Close-up slices for one lesion: mri, label, predictions (ROW_KEYS order), days."""
     dates = [str(d) for d in trajectory.allowed_dates]
@@ -259,22 +306,22 @@ def _lesion_closeups(trajectory, dataloader, models, global_rate, validation, de
         main_plot._trajectory_data(trajectory)
     )
     interpolation_date = main_plot._interpolation_date(trajectory)
-    interpolation_index = dates.index(interpolation_date) if interpolation_date is not None else None
-    panel_indices = main_plot._representative_label_indices(
-        main_plot._volume_from_radius_mm(label_radii_mm), interpolation_index
-    )[:N_COLUMNS]
+    sample = validation.get(f"{trajectory.patient_id}_{trajectory.label_id}") or {}
+    held_out = {str(d) for d in sample.get("extrapolation_dates", [])}
+    panel_indices = _panel_indices(
+        dates, label_radii_mm, interpolation_date, held_out,
+        label_days, MIDDLE_DAY_OVERRIDES.get(_lesion_name(trajectory)),
+    )
     panel_days = np.asarray(label_days, dtype=float)[panel_indices]
 
     training = [str(d) for d in training_dates(trajectory, validation)]
     training_days = [float(label_days[dates.index(d)]) for d in training]
-    sample = validation.get(f"{trajectory.patient_id}_{trajectory.label_id}") or {}
-    held_out = {str(d) for d in sample.get("extrapolation_dates", [])}
     lesion_rate = float(calculate_lesion_growth_rate_mm(trajectory, training))
 
     dilation_args = (labels, affine, dates, training, training_days, panel_days, lesion_z)
     copy = _last_scan_copy_slices(labels, dates, training, training_days, panel_days, lesion_z)
-    dilation_global = _first_scan_dilation_slices(*dilation_args, global_rate)
-    dilation_lesion = _first_scan_dilation_slices(*dilation_args, lesion_rate)
+    dilation_global = _last_scan_dilation_slices(*dilation_args, global_rate)
+    dilation_lesion = _last_scan_dilation_slices(*dilation_args, lesion_rate)
 
     # Query the models only inside the crop that gets plotted (same window as _render).
     label_stack = np.stack([labels[i][:, :, lesion_z] > 0.5 for i in panel_indices])
@@ -299,10 +346,15 @@ def _lesion_closeups(trajectory, dataloader, models, global_rate, validation, de
         plstm = _point_lstm_slices(
             models["plstm"], trajectory, patient_idx, panel_days, slice_xyz, crop_shape, device
         )
+        pmamba = _point_lstm_slices(
+            models["pmamba"], trajectory, patient_idx, panel_days, slice_xyz, crop_shape, device
+        )
         node = _node_slices(models["node"], patient_idx, panel_days, slice_xyz, crop_shape, device)
-    inr, plstm, node = (_pad_to_slice(masks, box, shape[:2]) for masks in (inr, plstm, node))
+    inr, plstm, pmamba, node = (
+        _pad_to_slice(masks, box, shape[:2]) for masks in (inr, plstm, pmamba, node)
+    )
 
-    predictions = [dilation_global, copy, dilation_lesion, inr, plstm, node]
+    predictions = [dilation_global, copy, dilation_lesion, inr, plstm, pmamba, node]
     mri_slices = main_plot._aligned_mri_slices(dataloader, trajectory, affine, shape, lesion_z)
     return {
         "mri": np.stack([mri_slices[i] for i in panel_indices]).astype(np.float32),
@@ -321,11 +373,13 @@ def _signature(args, name, global_rate):
         {
             "version": CACHE_VERSION,
             "lesion": name,
+            "middle_day": MIDDLE_DAY_OVERRIDES.get(name),
             "columns": N_COLUMNS,
             "global_growth_rate_mm_per_day": global_rate,
             "node": [args.run_id, args.model_artifact],
             "inr": [args.inr_run_id, args.inr_model_artifact],
             "plstm": [args.plstm_run_id, args.plstm_model_artifact],
+            "pmamba": [args.pmamba_run_id, args.pmamba_model_artifact],
         },
         sort_keys=True,
     )
@@ -378,7 +432,8 @@ def _draw_cell(ax, mri, label, prediction, window, frame):
     if np.any(prediction):
         ax.contour(prediction, levels=[0.5], colors=[main_plot.PREDICTION_COLOR], linewidths=0.9)
     ax.set_xlim(center_column - half, center_column + half)
-    ax.set_ylim(center_row + half, center_row - half)
+    half_height = half * CELL_HEIGHT_RATIO
+    ax.set_ylim(center_row + half_height, center_row - half_height)
     ax.set_xticks([])
     ax.set_yticks([])
     for spine in ax.spines.values():
@@ -393,14 +448,14 @@ def _draw_cell(ax, mri, label, prediction, window, frame):
 
 def _render(lesions, output_path):
     lesion_rows = math.ceil(len(lesions) / LESIONS_PER_ROW)
-    figure = plt.figure(figsize=(17, 6.2 * lesion_rows + 0.6))
+    figure = plt.figure(figsize=(17, 12.3 * CELL_HEIGHT_RATIO * lesion_rows + 1.2))
     outer = figure.add_gridspec(
         lesion_rows,
         LESIONS_PER_ROW,
         left=0.12,
         right=0.995,
-        top=0.93,
-        bottom=0.05,
+        top=0.925,
+        bottom=0.065,
         hspace=0.12,
         wspace=0.05,
     )
@@ -429,34 +484,33 @@ def _render(lesions, output_path):
                 if row == 0 and column == 0:
                     patient, lesion_id = str(lesion["name"]).split("_lesion_")
                     ax.set_title(
-                        f"Lesion {lesion_id} of patient {patient}", loc="left", fontsize=14
+                        f"Lesion {lesion_id} of patient {patient}", loc="left", fontsize=16
                     )
                 if column == 0 and index % LESIONS_PER_ROW == 0:
                     last_row = row == len(ROW_KEYS) - 1
                     ax.text(
                         -0.06, 0.5, ROW_LABELS[row],
-                        transform=ax.transAxes, ha="right", va="center", fontsize=10,
+                        transform=ax.transAxes, ha="right", va="center", fontsize=20,
+                        multialignment="right",
                         fontweight="bold" if last_row else "normal",
                     )
                 if row == len(ROW_KEYS) - 1:
                     ax.text(
                         0.5, -0.05, f"{lesion['days'][column]:.0f} d",
                         transform=ax.transAxes, ha="center", va="top",
-                        fontsize=7, color="grey",
+                        fontsize=9, color="grey",
                     )
     figure.legend(
         handles=[
             Line2D([], [], color=main_plot.LABEL_COLOR, linewidth=2, label="Label"),
             Line2D([], [], color=main_plot.PREDICTION_COLOR, linewidth=2, label="Prediction"),
-            Patch(facecolor="none", edgecolor=main_plot.INTERPOLATION_COLOR, linewidth=2,
-                  label="Interpolation scan"),
             Patch(facecolor="none", edgecolor=main_plot.EVALUATION_LABEL_COLOR, linewidth=2,
                   linestyle="--", label="Extrapolation scan"),
         ],
         loc="lower center",
-        ncol=4,
+        ncol=3,
         frameon=False,
-        fontsize=11,
+        fontsize=13,
     )
     figure.suptitle("Lesion close-ups comparison", y=0.985, fontsize=16)
     output_path.parent.mkdir(parents=True, exist_ok=True)
